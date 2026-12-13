@@ -1,0 +1,16 @@
+{
+  "domain": "bridgeos",
+  "name": "BridgeOS",
+  "version": "0.1.0",
+  "config_flow": true,
+  "documentation": "https://github.com/hashbridge-project/homeassistant-bridgeos",
+  "issue_tracker": "https://github.com/hashbridge-project/homeassistant-bridgeos/issues",
+  "codeowners": [],
+  "requirements": [],
+  "dependencies": [],
+  "iot_class": "local_polling",
+  "integration_type": "hub",
+  "dhcp": [
+    { "hostname": "bridgeos-*" }
+  ]
+}

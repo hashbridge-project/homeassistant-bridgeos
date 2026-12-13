@@ -1,0 +1,633 @@
+"""In-memory multi-miner heating / solar zone controller.
+
+A zone opens no network sockets of its own: it reads its member miners'
+coordinator snapshots in RAM and dispatches curtail/watt targets back through
+each miner's coordinator (and that miner's NAND wear guard). It combines a
+bounded PI thermostat and a ``Zone Power Budget`` into a single demand, runs the
+efficiency-first parallel split allocator, and enforces the hard
+over-temperature cutoff and the operator-selected sensor-loss policy.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from typing import TYPE_CHECKING, Optional
+
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_interval,
+)
+from homeassistant.util import dt as dt_util
+
+from datetime import timedelta
+
+from .const import (
+    CONF_FOLLOW_CLIMATE_SETPOINT,
+    CONF_LEAD_OFFSET_C,
+    CONF_MAX_ROOM_CUTOFF_C,
+    CONF_MIN_OFF_S,
+    CONF_MIN_ON_S,
+    CONF_SENSOR_STALE_TIMEOUT,
+    CONF_SENSOR_UNAVAILABLE_POLICY,
+    CONF_STAGGER_START_S,
+    CONF_TEMPERATURE_ENTITY,
+    CONF_ZONE_MAX_W,
+    CONF_ZONE_MEMBERS,
+    DEFAULT_LEAD_OFFSET_C,
+    DEFAULT_MAX_ROOM_CUTOFF_AIR_C,
+    DEFAULT_MIN_OFF_S,
+    DEFAULT_MIN_ON_S,
+    DEFAULT_SENSOR_STALE_TIMEOUT_S,
+    DEFAULT_STAGGER_START_S,
+    DOMAIN,
+    POLICY_CURTAIL_OFF,
+    POLICY_DROP_TO_MIN,
+    POLICY_HOLD_LAST,
+    PRESET_COMFORT,
+    PRESET_ECO,
+    PRESET_MANUAL_BUDGET,
+)
+from .temperature import StateView, follow_setpoint_c, read_ambient_c
+from .zone_allocator import (
+    MinerInfo,
+    PIThermostat,
+    ZoneAllocator,
+    evaluate_cutoff,
+    normalize_watt_bounds,
+)
+
+if TYPE_CHECKING:
+    from homeassistant.config_entries import ConfigEntry
+
+    from .coordinator import BridgeOSDataCoordinator
+
+LOGGER = logging.getLogger(__package__)
+
+CONTROL_TICK = timedelta(seconds=15)
+ECO_SETBACK_C = 1.5
+CUTOFF_HYSTERESIS_C = 1.5
+HVAC_OFF = "off"
+HVAC_HEAT = "heat"
+
+
+def _opt(entry: "ConfigEntry", key, default):
+    if key in entry.options:
+        return entry.options[key]
+    return entry.data.get(key, default)
+
+
+class ZoneController:
+    """Runtime brain for one heating/solar zone."""
+
+    def __init__(self, hass: HomeAssistant, entry: "ConfigEntry") -> None:
+        self.hass = hass
+        self.entry = entry
+        self.member_entry_ids: list[str] = list(
+            _opt(entry, CONF_ZONE_MEMBERS, []))
+        self.temperature_entity: Optional[str] = _opt(
+            entry, CONF_TEMPERATURE_ENTITY, None)
+        self.zone_max_w: float = float(_opt(entry, CONF_ZONE_MAX_W, 0.0))
+        self.max_room_cutoff_c: float = float(
+            _opt(entry, CONF_MAX_ROOM_CUTOFF_C, DEFAULT_MAX_ROOM_CUTOFF_AIR_C))
+        self.sensor_stale_timeout_s: float = float(
+            _opt(entry, CONF_SENSOR_STALE_TIMEOUT, DEFAULT_SENSOR_STALE_TIMEOUT_S))
+        self.sensor_policy: str = _opt(
+            entry, CONF_SENSOR_UNAVAILABLE_POLICY, POLICY_CURTAIL_OFF)
+        self.follow_climate_setpoint: bool = bool(
+            _opt(entry, CONF_FOLLOW_CLIMATE_SETPOINT, False))
+        self.lead_offset_c: float = float(
+            _opt(entry, CONF_LEAD_OFFSET_C, DEFAULT_LEAD_OFFSET_C))
+
+        self.allocator = ZoneAllocator(
+            min_on_s=float(_opt(entry, CONF_MIN_ON_S, DEFAULT_MIN_ON_S)),
+            min_off_s=float(_opt(entry, CONF_MIN_OFF_S, DEFAULT_MIN_OFF_S)),
+            stagger_start_s=float(
+                _opt(entry, CONF_STAGGER_START_S, DEFAULT_STAGGER_START_S)),
+        )
+        self.pi = PIThermostat(kp_w_per_c=1000.0, ki_w_per_c_s=1.0, cap_w=0.0)
+
+        # Operator-facing zone state.
+        self.hvac_mode: str = HVAC_OFF
+        self.preset: str = PRESET_COMFORT
+        self.target_temp_c: float = 21.0
+        self.budget_w: Optional[float] = None  # None = no external cap
+
+        # Live computed state (read by entities).
+        self.current_temp_c: Optional[float] = None
+        self.demand_w: float = 0.0
+        self.heating: bool = False
+        self.sensor_fault: bool = False
+        self._cutoff_tripped: bool = False
+
+        self._listeners: list = []
+        self._unsub = []
+        self._last_control_mono: Optional[float] = None
+        self._last_temp_value: Optional[float] = None
+        self._last_temp_change_mono: Optional[float] = None
+
+        # Safety coordination for staggered starts. ``_safety_epoch`` is a
+        # monotonic counter bumped on every park/cutoff/OFF/cap-shed; a delayed
+        # start that sees it advance during its awaited watt write aborts.
+        self._hard_park: bool = False
+        self._safety_epoch: int = 0
+        self._last_cap: Optional[float] = None
+        self._target_active: set[str] = set()
+        # Latest per-MAC desired watt limit from the most recent allocation, so
+        # a delayed start applies the CURRENT target (not the one cached when it
+        # was scheduled) when it finally fires.
+        self._target_watts: dict[str, float] = {}
+        # Set once the zone is torn down: an in-flight pre-wake write must never
+        # go on to uncurtail a miner after unload.
+        self._closed: bool = False
+        # Pending staggered-start timers, keyed by MAC, so they can be
+        # cancelled the instant a park/cutoff/OFF decision supersedes them.
+        self._wake_unsubs: dict[str, callable] = {}
+
+    # ---- lifecycle ----------------------------------------------------------
+    async def async_start(self) -> None:
+        if self.temperature_entity:
+            self._unsub.append(async_track_state_change_event(
+                self.hass, [self.temperature_entity], self._on_temp_event))
+        for runtime in self._member_runtimes():
+            self._unsub.append(
+                runtime.coordinator.async_add_listener(self._on_member_update))
+        self._unsub.append(async_track_time_interval(
+            self.hass, self._on_tick, CONTROL_TICK))
+        await self._async_control()
+
+    async def async_shutdown(self) -> None:
+        # Mark closed and advance the safety epoch BEFORE cancelling timers, so
+        # any pre-wake write already awaiting re-checks and abandons its
+        # curtail("none") instead of energizing a miner in a torn-down zone.
+        self._closed = True
+        self._safety_epoch += 1
+        self._target_active = set()
+        self._cancel_all_wakes()
+        for unsub in self._unsub:
+            unsub()
+        self._unsub.clear()
+
+    def async_add_listener(self, update_callback) -> callable:
+        self._listeners.append(update_callback)
+
+        def remove():
+            if update_callback in self._listeners:
+                self._listeners.remove(update_callback)
+
+        return remove
+
+    @callback
+    def _notify(self) -> None:
+        for cb in list(self._listeners):
+            cb()
+
+    # ---- member access ------------------------------------------------------
+    def _member_runtimes(self) -> list:
+        store = self.hass.data.get(DOMAIN, {})
+        out = []
+        for entry_id in self.member_entry_ids:
+            runtime = store.get(entry_id)
+            if runtime is not None and hasattr(runtime, "coordinator"):
+                out.append(runtime)
+        return out
+
+    def _registered_coordinator(self, mac: str):
+        """The currently registered coordinator for a member id, or ``None``.
+
+        Looked up live from the zone registry so a delayed start never acts
+        through a stale coordinator reference captured before the member was
+        removed, reloaded, or replaced by a new coordinator instance. Keyed by
+        the coordinator's non-empty ``stable_id`` (MAC or host-typed id).
+        """
+        for runtime in self._member_runtimes():
+            coord = runtime.coordinator
+            if coord.stable_id == mac:
+                return coord
+        return None
+
+    def _member_infos(self) -> tuple[list[MinerInfo], dict]:
+        infos: list[MinerInfo] = []
+        coord_by_mac: dict = {}
+        for runtime in self._member_runtimes():
+            coord: "BridgeOSDataCoordinator" = runtime.coordinator
+            snap = coord.data or {}
+            power = snap.get("power") or {}
+            supervisor = snap.get("supervisor") or {}
+            curtail = snap.get("curtail") or {}
+            healthy = bool(coord.last_update_success) and not supervisor.get("latched")
+            # Snap the selectable span to PUT's integer-watt domain at the
+            # boundary; an unrepresentable span (fractional, inverted, or
+            # non-finite) forces the miner unhealthy so it is never selected.
+            norm = normalize_watt_bounds(power.get("selectable_min_w"),
+                                         power.get("selectable_max_w"))
+            if norm is None:
+                healthy = False
+                min_w, max_w = 0.0, 0.0
+            else:
+                min_w, max_w = float(norm[0]), float(norm[1])
+            curtailed = curtail.get("level") == "off"
+            infos.append(MinerInfo(
+                mac=coord.stable_id, healthy=bool(healthy),
+                min_w=min_w, max_w=max_w, curtailed=curtailed))
+            coord_by_mac[coord.stable_id] = coord
+        return infos, coord_by_mac
+
+    def _sum_max(self, infos: list[MinerInfo]) -> float:
+        return sum(m.max_w for m in infos if m.healthy)
+
+    def _effective_cap(self, infos: list[MinerInfo]) -> float:
+        """Hard ceiling on total allocated watts.
+
+        ``min(sum(max_w), zone_max_w, zone_power_budget_w)`` -- the operator's
+        power budget is as hard a ceiling as the breaker/circuit ``zone_max_w``,
+        so a breaker or solar cap is never exceeded.
+        """
+        cap = self._sum_max(infos)
+        if self.zone_max_w > 0:
+            cap = min(cap, self.zone_max_w)
+        if self.budget_w is not None:
+            cap = min(cap, max(0.0, self.budget_w))
+        # Floor to whole watts: the cap is an integer-watt ceiling, so a
+        # fractional operator budget can never admit a sub-watt of headroom.
+        return float(math.floor(cap)) if math.isfinite(cap) else cap
+
+    # ---- temperature reading ------------------------------------------------
+    def _read_temperature(self) -> tuple[Optional[StateView], Optional[float]]:
+        if not self.temperature_entity:
+            return None, None
+        state = self.hass.states.get(self.temperature_entity)
+        if state is None:
+            return None, None
+        domain = self.temperature_entity.split(".", 1)[0]
+        view = StateView(domain=domain, state=state.state,
+                         attributes=dict(state.attributes))
+        system_unit = self.hass.config.units.temperature_unit
+        ambient = read_ambient_c(view, system_unit=system_unit)
+        return view, ambient
+
+    def _is_stale(self, ambient: Optional[float], now_mono: float) -> bool:
+        if ambient is None:
+            return True
+        if ambient != self._last_temp_value:
+            self._last_temp_value = ambient
+            self._last_temp_change_mono = now_mono
+            return False
+        if self._last_temp_change_mono is None:
+            self._last_temp_change_mono = now_mono
+            return False
+        return (now_mono - self._last_temp_change_mono) > self.sensor_stale_timeout_s
+
+    # ---- events -------------------------------------------------------------
+    @callback
+    def _on_member_update(self) -> None:
+        self.hass.async_create_task(self._async_control())
+
+    @callback
+    def _on_temp_event(self, _event: Event) -> None:
+        self.hass.async_create_task(self._async_control())
+
+    @callback
+    def _on_tick(self, _now) -> None:
+        self.hass.async_create_task(self._async_control())
+
+    # ---- control loop -------------------------------------------------------
+    async def _async_control(self) -> None:
+        now_mono = self.hass.loop.time()
+        dt_s = 0.0
+        if self._last_control_mono is not None:
+            dt_s = now_mono - self._last_control_mono
+        self._last_control_mono = now_mono
+
+        infos, coord_by_mac = self._member_infos()
+        if not infos:
+            return
+
+        system_unit = self.hass.config.units.temperature_unit
+        view, ambient = self._read_temperature()
+        self.current_temp_c = ambient
+
+        # Off: park everyone, bypass dwell.
+        if self.hvac_mode == HVAC_OFF:
+            self.sensor_fault = False
+            await self._hard_park_all(infos, coord_by_mac, now_mono)
+            self._notify()
+            return
+
+        # Follow Smart Thermostat: an upstream OFF/COOL/FAN/DRY state means the
+        # room does not want heat right now. Park immediately, bypassing dwell,
+        # exactly like HVAC OFF -- and ahead of the Manual Budget preset, so a
+        # fixed budget never keeps miners heating a room the thermostat has shut
+        # off. (When the thermostat is HEAT/AUTO, demand follows its setpoint.)
+        if self._follow_demand_zero(view, system_unit):
+            self.sensor_fault = False
+            await self._hard_park_all(infos, coord_by_mac, now_mono)
+            self._notify()
+            return
+
+        # Hard over-temperature cutoff (uses ambient when available).
+        self._cutoff_tripped = evaluate_cutoff(
+            ambient, self.max_room_cutoff_c, self._cutoff_tripped,
+            CUTOFF_HYSTERESIS_C)
+        if self._cutoff_tripped:
+            await self._hard_park_all(infos, coord_by_mac, now_mono)
+            self._notify()
+            return
+
+        # Sensor-loss handling.
+        stale = self._is_stale(ambient, now_mono)
+        self.sensor_fault = stale
+        if stale:
+            await self._apply_sensor_policy(infos, coord_by_mac, now_mono)
+            self._notify()
+            return
+
+        demand = self._compute_demand(view, ambient, infos, dt_s, system_unit)
+        self.demand_w = demand
+        self.heating = demand > 0
+        self._hard_park = False
+        cap = self._effective_cap(infos)
+        # A dropping cap (budget or breaker limit lowered) is a safety event:
+        # bump the epoch so any in-flight staggered start re-verifies and aborts
+        # if it would now breach the lower ceiling.
+        if self._last_cap is not None and cap < self._last_cap - 1e-9:
+            self._safety_epoch += 1
+        self._last_cap = cap
+        commands = self.allocator.allocate(demand, infos, now_mono, cap_w=cap)
+        # The miners the allocator now intends to run: the delayed-start
+        # callbacks check this set before uncurtailing.
+        self._target_active = self.allocator.active_macs()
+        # Any queued start whose miner is no longer in the active set (it went
+        # unhealthy, or the cap/demand deselected it) is cancelled now, so a
+        # stale 10 s timer cannot fire a resume for a unit the allocator has
+        # dropped while another miner has taken its budget share.
+        for mac in [m for m in self._wake_unsubs if m not in self._target_active]:
+            self._cancel_wake(mac)
+        # Latest desired watts per miner, so a pending stagger applies the
+        # current (possibly lowered) limit when it fires, not a stale one.
+        self._target_watts = {c.mac: c.watts for c in commands
+                              if c.watts is not None}
+        await self._dispatch(commands, coord_by_mac)
+        self._notify()
+
+    def _follow_demand_zero(self, view, system_unit) -> bool:
+        """Whether Follow mode says the upstream thermostat wants no heat."""
+        if not self.follow_climate_setpoint:
+            return False
+        if view is None or view.domain != "climate":
+            return False
+        follow = follow_setpoint_c(view, self.lead_offset_c,
+                                   system_unit=system_unit)
+        return bool(follow.available and follow.demand_zero)
+
+    async def _hard_park_all(self, infos, coord_by_mac, now_mono) -> None:
+        """Park every miner now: cancel pending starts and bypass dwell."""
+        self.heating = False
+        self.demand_w = 0.0
+        self._hard_park = True
+        self._safety_epoch += 1  # abort any in-flight staggered start
+        self._target_active = set()
+        self._target_watts = {}
+        self._cancel_all_wakes()
+        # No heat is wanted: unwind the thermostat so resume does not surge.
+        self.pi.reset()
+        await self._dispatch(self.allocator.force_off(infos, now_mono),
+                             coord_by_mac)
+
+    def _compute_demand(self, view, ambient, infos, dt_s, system_unit) -> float:
+        cap = self._effective_cap(infos)
+        budget = self.budget_w if self.budget_w is not None else cap
+        budget = min(budget, cap)
+
+        if self.preset == PRESET_MANUAL_BUDGET:
+            return max(0.0, budget)
+
+        target = self.target_temp_c
+        if (view is not None and view.domain == "climate"
+                and self.follow_climate_setpoint):
+            follow = follow_setpoint_c(view, self.lead_offset_c,
+                                       system_unit=system_unit)
+            if follow.available:
+                if follow.demand_zero:
+                    return 0.0
+                if follow.target_c is not None:
+                    target = follow.target_c
+        if self.preset == PRESET_ECO:
+            target -= ECO_SETBACK_C
+
+        self.pi.cap_w = cap
+        self.pi.kp_w_per_c = (cap / 3.0) if cap > 0 else 0.0
+        self.pi.ki_w_per_c_s = self.pi.kp_w_per_c / 600.0
+        q = self.pi.compute(target, ambient, dt_s, cap_w=cap)
+        return max(0.0, min(q, budget))
+
+    async def _apply_sensor_policy(self, infos, coord_by_mac, now_mono) -> None:
+        if self.sensor_policy == POLICY_CURTAIL_OFF:
+            # Treat a lost sensor like OFF: park all and cancel pending starts.
+            await self._hard_park_all(infos, coord_by_mac, now_mono)
+        elif self.sensor_policy == POLICY_DROP_TO_MIN:
+            # Hold the already-running miners at min; never start a new one
+            # blind, so cancel any in-flight stagger and block fresh wakes.
+            self.heating = False
+            self._hard_park = True
+            self._safety_epoch += 1
+            self._cancel_all_wakes()
+            self._target_active = set()
+            await self._dispatch(self.allocator.hold_min(infos, now_mono),
+                                 coord_by_mac)
+        elif self.sensor_policy == POLICY_HOLD_LAST:
+            # Hold last output: a healthy miner keeps running untouched. But a
+            # miner that has newly latched or gone unhealthy is dropped from the
+            # held set and its pending start cancelled -- hold-last never
+            # wakes/resumes a latched or faulted unit. (_do_wake re-checks latch
+            # and health too, so an already-queued start cannot slip through.)
+            for m in infos:
+                if not m.healthy:
+                    self._cancel_wake(m.mac)
+                    self._target_active.discard(m.mac)
+
+    # ---- dispatch -----------------------------------------------------------
+    async def _dispatch(self, commands, coord_by_mac) -> None:
+        for cmd in commands:
+            coord = coord_by_mac.get(cmd.mac)
+            if coord is None:
+                continue
+            if cmd.park:
+                # A park supersedes any pending staggered start for this miner.
+                self._cancel_wake(cmd.mac)
+                self.hass.async_create_task(coord.async_curtail("off"))
+                continue
+            if cmd.wake:
+                # The watt limit is applied inside the wake, before uncurtail.
+                self._schedule_wake(coord, cmd.mac, cmd.wake_delay_s, cmd.watts)
+            elif cmd.watts is not None:
+                # Already-active miner: adjust its limit via the wear guard.
+                self.hass.async_create_task(
+                    coord.async_set_power_limit(cmd.watts))
+
+    def _schedule_wake(self, coord, mac: str, delay_s: float,
+                       watts: Optional[float]) -> None:
+        self._cancel_wake(mac)
+        if self._closed:
+            return
+        # Capture the safety epoch NOW, at schedule time -- not when the timer
+        # fires. A park/cutoff/cap-drop/unload between scheduling and firing
+        # advances the epoch, so the delayed start sees the mismatch and
+        # abandons itself even if another control tick runs before _do_wake's
+        # body executes.
+        sched_epoch = self._safety_epoch
+        if delay_s <= 0:
+            self.hass.async_create_task(
+                self._do_wake(coord, mac, watts, sched_epoch))
+            return
+        from homeassistant.helpers.event import async_call_later
+
+        @callback
+        def _fire(_now):
+            self._wake_unsubs.pop(mac, None)
+            self.hass.async_create_task(
+                self._do_wake(coord, mac, watts, sched_epoch))
+
+        self._wake_unsubs[mac] = async_call_later(self.hass, delay_s, _fire)
+
+    async def _do_wake(self, coord, mac: str, watts: Optional[float],
+                       sched_epoch: int) -> None:
+        """Fire a staggered start, re-verifying safety and demand at fire time.
+
+        Conditions can change during the stagger delay or during the awaited
+        watt write (a cutoff trips, the thermostat shuts off, the cap drops,
+        demand collapses, the zone unloads), so the start is abandoned unless
+        this miner is still wanted both before AND after the write. The limit
+        applied is the CURRENT desired watts (re-read at fire time), and if the
+        safety epoch advanced since the timer was scheduled the pending start is
+        stale and dropped -- the next control tick reschedules it if still
+        wanted. If the watt write fails the miner is NOT energized.
+        """
+        # A miner that was removed/reloaded, dropped a poll, latched, or lost a
+        # valid selectable range since the timer was queued must not be resumed.
+        # The SAME full health predicate guards both sides of the await.
+        if not self._is_miner_healthy(coord, mac):
+            return
+        # A safety event since this start was queued (cap drop, park, cutoff,
+        # unload) makes the pending start stale -- abandon it.
+        if self._safety_epoch != sched_epoch:
+            return
+        watts = self._target_watts.get(mac, watts)
+        epoch = self._safety_epoch
+        if watts is not None:
+            ok = await coord.async_apply_limit_now(watts)
+            if not ok:
+                # Could not set the safe target watts: do not energize.
+                return
+        # Re-verify after the await with the exact same predicate: a safety
+        # event, unload, poll failure, fresh latch, lost selectable range, or a
+        # member swap during the write must win.
+        if self._safety_epoch != epoch or not self._is_miner_healthy(coord, mac):
+            return
+        await coord.async_curtail("none", bypass_delay=True)
+
+    def _is_miner_healthy(self, coord, mac: str) -> bool:
+        """Full predicate gating a staggered start, used on BOTH sides of await.
+
+        Requires the live registered coordinator to be this one, a fresh
+        successful poll, a non-null snapshot, a non-latched supervisor, a valid
+        selectable range (``min_w > 0`` and ``max_w >= min_w``), and a current
+        active desired allocation (``> 0``).
+        """
+        if self._closed:
+            return False
+        if self._registered_coordinator(mac) is not coord:
+            return False
+        if not coord.last_update_success:
+            return False
+        data = coord.data
+        if not data:
+            return False
+        supervisor = data.get("supervisor") or {}
+        if supervisor.get("latched"):
+            return False
+        power = data.get("power") or {}
+        # A valid selectable range must survive integer-watt normalization:
+        # ceil(min_w) <= floor(max_w), finite, and strictly positive.
+        if normalize_watt_bounds(power.get("selectable_min_w"),
+                                 power.get("selectable_max_w")) is None:
+            return False
+        return self._wake_wanted(mac)
+
+    def _wake_wanted(self, mac: str) -> bool:
+        return not (self._hard_park or self.demand_w <= 0
+                    or mac not in self._target_active)
+
+    def _cancel_wake(self, mac: str) -> None:
+        unsub = self._wake_unsubs.pop(mac, None)
+        if unsub is not None:
+            unsub()
+
+    def _cancel_all_wakes(self) -> None:
+        for unsub in list(self._wake_unsubs.values()):
+            unsub()
+        self._wake_unsubs.clear()
+
+    # ---- operator setters (from entities) -----------------------------------
+    async def async_set_hvac_mode(self, mode: str) -> None:
+        self.hvac_mode = mode
+        if mode == HVAC_OFF:
+            self.pi.reset()
+        await self._async_control()
+
+    async def async_set_preset(self, preset: str) -> None:
+        self.preset = preset
+        await self._async_control()
+
+    async def async_set_target_temp(self, target_c: float) -> None:
+        self.target_temp_c = float(target_c)
+        await self._async_control()
+
+    async def async_set_budget_w(self, budget_w: float) -> None:
+        self.budget_w = max(0.0, float(budget_w))
+        await self._async_control()
+
+    async def async_set_max_cutoff(self, cutoff_c: float) -> None:
+        self.max_room_cutoff_c = float(cutoff_c)
+        await self._async_control()
+
+    async def async_set_sensor_policy(self, policy: str) -> None:
+        self.sensor_policy = policy
+        await self._async_control()
+
+    # ---- aggregates for sensors --------------------------------------------
+    def aggregates(self) -> dict:
+        total_w = 0.0
+        total_ths = 0.0
+        active = 0
+        power_valid = True
+        for runtime in self._member_runtimes():
+            coord = runtime.coordinator
+            snap = coord.data or {}
+            power = snap.get("power") or {}
+            hashrate = snap.get("hashrate") or {}
+            curtail = snap.get("curtail") or {}
+            w = power.get("watts")
+            ths = hashrate.get("window_1m_ths")
+            if curtail.get("level") != "off":
+                active += 1
+                # An active member whose telemetry is stale (poll failed, or no
+                # watt figure) makes the zone total untrustworthy: do not fold a
+                # zero into it -- surface None so energy integration pauses.
+                if not coord.last_update_success or not isinstance(w, (int, float)):
+                    power_valid = False
+                else:
+                    total_w += float(w)
+            if isinstance(ths, (int, float)):
+                total_ths += float(ths)
+        power_w = total_w if (active > 0 and power_valid) else None
+        eff = (power_w / total_ths) if (power_w is not None and total_ths > 0) \
+            else None
+        return {
+            "power_w": power_w,
+            "hashrate_ths": total_ths,
+            "efficiency_jth": eff,
+            "active_miners": active,
+        }

@@ -1,0 +1,489 @@
+"""Data coordinator and config-entry runtime for BridgeOS miners and zones.
+
+The miner coordinator polls ``GET /v1/snapshot`` over Home Assistant's shared
+aiohttp keep-alive session (using none of the miner's browser WebSocket slots),
+applies a deterministic per-MAC start jitter so a fleet spreads its requests
+across the poll interval, refreshes immediately after any control write, and
+routes power-limit writes through the NAND wear guard. Heating zones coordinate
+their member miners purely in memory, opening no extra sockets.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import math
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any, Optional
+
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryError,
+    ConfigEntryNotReady,
+)
+from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+
+from .api import build_client
+from .api_core import (
+    AuthFailed,
+    BridgeOSApiError,
+    CannotConnect,
+    NotBridgeOSDeviceError,
+    coerce_port as _coerce_port,
+    is_bridgeos_snapshot,
+    normalize_mac,
+    snapshot_mac,
+    snapshot_power_limit_w,
+)
+from .const import (
+    AUTH_TIER_ADMIN,
+    AUTH_TIER_OPEN_READ,
+    AUTH_TIER_VIEWER,
+    CONF_AUTH_TIER,
+    CONF_BASE_URL,
+    CONF_HOST,
+    CONF_MAC,
+    CONF_PORT,
+    CONF_POLL_INTERVAL,
+    CONF_WEAR_DEADBAND,
+    CONF_WEAR_MIN_INTERVAL,
+    DEFAULT_POLL_INTERVAL_S,
+    DEFAULT_WEAR_DEADBAND_W,
+    DEFAULT_WEAR_MIN_INTERVAL_S,
+    DOMAIN,
+)
+from .wear_guard import WearGuard
+from .zone_allocator import normalize_watt_bounds
+
+if TYPE_CHECKING:
+    from homeassistant.config_entries import ConfigEntry
+
+    from .api_core import ApiClient
+    from .zone import ZoneController
+
+LOGGER = logging.getLogger(__package__)
+
+# Backoff before retrying a power-limit write that failed (no NAND write
+# happened, so a sooner retry than the wear interval is safe for flash wear).
+RETRY_BACKOFF_S = 15.0
+
+
+def mac_jitter_s(mac: str, interval_s: float) -> float:
+    """Deterministic start offset in ``[0, interval_s)`` from the MAC."""
+    if interval_s <= 0:
+        return 0.0
+    digest = hashlib.sha256(mac.encode("utf-8")).digest()
+    frac = int.from_bytes(digest[:4], "big") / 0x1_0000_0000
+    return frac * interval_s
+
+
+class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
+    """Polls one BridgeOS miner and dispatches wear-guarded control writes."""
+
+    def __init__(self, hass: HomeAssistant, entry: "ConfigEntry",
+                 api: "ApiClient", *, poll_interval: int,
+                 mac: Optional[str],
+                 read_only: bool, wear_min_interval: float,
+                 wear_deadband: float,
+                 tier: str = AUTH_TIER_OPEN_READ) -> None:
+        # mac may be None/invalid (missing saved MAC); keep setup crash-free and
+        # let the protected-tier MAC check fail closed on the first poll. A
+        # non-empty stable_id is ALWAYS exposed: the normalised MAC when valid,
+        # else a host-typed id (Open-Read). It is the identity used for runtime
+        # registry keys, entity unique_ids and device identifiers -- never None.
+        self.normalized_mac = normalize_mac(mac)
+        if self.normalized_mac:
+            self.stable_id = self.normalized_mac
+        else:
+            host = (entry.data.get(CONF_HOST) or "").strip().lower()
+            port = _coerce_port(entry.data.get(CONF_PORT)) or ""
+            self.stable_id = f"host:{host}:{port}"
+        self.mac = mac or ""
+        super().__init__(
+            hass, LOGGER, name=f"{DOMAIN} {self.stable_id}",
+            update_interval=timedelta(seconds=poll_interval),
+        )
+        self.api = api
+        self._expected_mac = self.normalized_mac
+        self.read_only = read_only
+        self.tier = tier
+        self._wear = WearGuard(min_interval_s=wear_min_interval,
+                               deadband_w=wear_deadband)
+        self._wear_unsub = None
+        # Serialises power-limit writes on this coordinator so a stagger-timer
+        # pre-wake write and a poll-refresh flush arriving together cannot fire
+        # two concurrent PUT /v1/settings requests.
+        self._power_write_lock = asyncio.Lock()
+        # Monotonic poll generation, bumped on every delivered snapshot, plus
+        # the last committed write within the CURRENT generation. Together they
+        # coalesce truly-concurrent pre-wake writes on one snapshot without
+        # trusting a stale snapshot once a fresh poll has landed.
+        self._poll_seq: int = 0
+        self._applied_in_poll: Optional[tuple[int, int]] = None
+        self._initial_jitter = mac_jitter_s(self.stable_id, poll_interval)
+        self._jittered = False
+
+    async def _async_update_data(self) -> dict:
+        if not self._jittered:
+            self._jittered = True
+            # Deterministic per-MAC start offset so a fleet spreads its polls
+            # evenly across the interval instead of hitting every miner at once.
+            if self._initial_jitter > 0:
+                await asyncio.sleep(self._initial_jitter)
+        try:
+            snapshot = await self.api.get_snapshot()
+        except NotBridgeOSDeviceError as err:
+            raise UpdateFailed(f"device is not a BridgeOS miner: {err}") from err
+        except AuthFailed as err:
+            # A revoked admin session or viewer key triggers HA's reauth flow.
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except (CannotConnect, BridgeOSApiError) as err:
+            raise UpdateFailed(str(err)) from err
+        if not is_bridgeos_snapshot(snapshot):
+            raise UpdateFailed("snapshot did not identify a BridgeOS miner")
+        # Bind identity to the configured MAC so a DHCP IP swap never attributes
+        # another miner's telemetry/controls to this entry.
+        self._verify_mac(snapshot)
+        protected = self.tier in (AUTH_TIER_ADMIN, AUTH_TIER_VIEWER)
+        if protected:
+            # A protected read: /v1/snapshot can answer 200 with public-only
+            # fields under Open-Read even when the Viewer key / Admin session is
+            # invalid, so probe a protected endpoint (/v1/latch) whose 401 means
+            # the credential really failed -> admin re-login or reauth.
+            await self._attach_latch(snapshot)
+        if not self.read_only:
+            await self._attach_profiles(snapshot)
+        # A fresh snapshot is being delivered: advance the poll generation so a
+        # pre-wake write recorded against an older snapshot is no longer trusted.
+        self._poll_seq += 1
+        return snapshot
+
+    def _verify_mac(self, snapshot: dict) -> None:
+        # Both are already normalised (``None`` if missing/invalid).
+        seen = snapshot_mac(snapshot)
+        if self.tier in (AUTH_TIER_ADMIN, AUTH_TIER_VIEWER):
+            # Fail closed: a protected entry must have a valid saved MAC AND see
+            # a valid live MAC that matches, on every poll. A missing/invalid
+            # saved or live MAC is never treated as "nothing to bind" -- that
+            # would skip continuity and let a DHCP IP swap attach another unit.
+            if not self._expected_mac:
+                raise UpdateFailed(
+                    "configured MAC is missing or invalid for a protected tier")
+            if not seen:
+                raise UpdateFailed(
+                    "snapshot is missing a valid identity.mac for a protected "
+                    "tier")
+            if seen != self._expected_mac:
+                raise UpdateFailed(
+                    f"MAC mismatch: configured {self._expected_mac}, "
+                    f"responder reported {seen}")
+            return
+        # Open-Read: a host-typed unique_id has no MAC to bind, so only compare
+        # when both a saved and a live MAC are present.
+        if not self._expected_mac:
+            return
+        if seen and seen != self._expected_mac:
+            raise UpdateFailed(
+                f"MAC mismatch: configured {self._expected_mac}, "
+                f"responder reported {seen}")
+
+    async def _attach_latch(self, snapshot: dict) -> None:
+        try:
+            latch = await self.api.get_latch()
+        except AuthFailed as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except (CannotConnect, BridgeOSApiError):
+            return  # a missing/erroring latch endpoint must not fail the poll
+        if isinstance(snapshot, dict) and isinstance(latch, dict):
+            snapshot["latch_doc"] = latch
+
+    async def _attach_profiles(self, snapshot: dict) -> None:
+        try:
+            profiles = await self.api.fetch_profiles()
+        except AuthFailed as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except (CannotConnect, BridgeOSApiError):
+            profiles = None
+        if isinstance(snapshot, dict) and profiles is not None:
+            snapshot["profiles_doc"] = profiles
+
+    # ---- control writes (all refresh immediately on success) ----------------
+    async def async_set_power_limit(self, watts: float) -> None:
+        """Request a power-limit watt target through the NAND wear guard."""
+        now = self.hass.loop.time()
+        decision = self._wear.request(watts, now)
+        if decision.dispatch:
+            await self._commit_power(decision.watts)
+        elif decision.schedule_at is not None:
+            self._arm_flush(decision.schedule_at - now)
+
+    def _arm_flush(self, delay_s: float) -> None:
+        if self._wear_unsub is not None:
+            self._wear_unsub()
+        self._wear_unsub = async_call_later(
+            self.hass, max(0.0, delay_s), self._flush_pending)
+
+    async def _flush_pending(self, _now) -> None:
+        self._wear_unsub = None
+        now = self.hass.loop.time()
+        decision = self._wear.flush(now)
+        if decision.dispatch:
+            await self._commit_power(decision.watts)
+        elif decision.schedule_at is not None:
+            self._arm_flush(decision.schedule_at - now)
+
+    def _current_revision(self) -> Optional[int]:
+        data = self.data or {}
+        settings = data.get("settings") if isinstance(data, dict) else None
+        if isinstance(settings, dict):
+            rev = settings.get("desired_revision")
+            if isinstance(rev, int):
+                return rev
+        return None
+
+    async def _commit_power(self, watts: float) -> bool:
+        """Commit a watt limit under the per-coordinator write lock.
+
+        Returns True on success (or when the limit is already in force), False
+        on failure or an active backoff.
+        """
+        async with self._power_write_lock:
+            now = self.hass.loop.time()
+            # Re-check inside the lock: a concurrent write (a stagger-timer
+            # pre-wake apply and a poll-refresh flush can arrive together at
+            # t = retry_after) may have already landed this exact target or
+            # opened a backoff while we waited for the lock. Never issue a
+            # duplicate PUT.
+            if (self._wear.retry_after is not None
+                    and now < self._wear.retry_after):
+                self._wear.pending_w = watts
+                self._arm_flush(self._wear.retry_after - now)
+                return False
+            live = snapshot_power_limit_w(self.data)
+            if live is not None and abs(live - watts) <= self._wear.deadband_w:
+                self._wear.note_committed(watts, now)
+                return True
+            return await self._commit_power_locked(watts)
+
+    async def _commit_power_locked(self, watts: float) -> bool:
+        """Issue the actual power-limit write. Caller holds ``_write_lock``."""
+        try:
+            revision = self._current_revision()
+            if revision is None:
+                fresh = await self.api.get("/v1/settings")
+                revision = fresh.get("desired_revision")
+            if not isinstance(revision, int):
+                raise BridgeOSApiError("settings revision unavailable")
+            await self.api.set_power_limit(revision, watts)
+        except (BridgeOSApiError, CannotConnect) as err:
+            # The write did not succeed (e.g. refusal or an expected_revision
+            # conflict): do NOT record it as committed; refresh the snapshot so
+            # the next attempt uses a fresh revision, keep the target pending,
+            # and arm a bounded retry (never tight-loop, never silently drop).
+            LOGGER.warning("BridgeOS power-limit write failed (%s): %s",
+                           self.mac, err)
+            self._wear.note_failed(watts, self.hass.loop.time(),
+                                   RETRY_BACKOFF_S)
+            await self.async_request_refresh()
+            self._arm_flush(RETRY_BACKOFF_S)
+            return False
+        self._wear.note_committed(watts, self.hass.loop.time())
+        # Record the limit now in force for THIS poll generation, so a
+        # concurrent lock-holder on the same snapshot coalesces instead of
+        # issuing a duplicate PUT (and still writes when it needs a lower limit).
+        self._applied_in_poll = (self._poll_seq, int(round(watts)))
+        await self.async_request_refresh()
+        # A newer target may have arrived while this write was in flight.
+        due = self._wear.due_time()
+        if due is not None:
+            self._arm_flush(due - self.hass.loop.time())
+        return True
+
+    async def async_apply_limit_now(self, watts: float) -> bool:
+        """Commit a watt limit synchronously (used before waking a parked miner).
+
+        Returns True if the safe limit is in force (already at/below the target,
+        or the write succeeded); False if a backoff is active or the write
+        failed, so the caller must NOT energize the miner.
+
+        Every decision is made INSIDE the per-coordinator write lock, with no
+        fast-return beforehand: acquiring the lock first means an in-flight
+        3,000 W write has fully completed (so last_sent_w reflects it) before we
+        decide whether a 1,250 W write is still needed.
+        """
+        # Quantize the target DOWN to whole watts once, and use it everywhere:
+        # the PUT payload and every comparison. Otherwise a fractional caller
+        # (1166.667) would write int(round(.)) = 1167 and then fail the later
+        # 1167 <= 1166.667 skip check, re-writing forever.
+        wanted_w = int(math.floor(float(watts)))
+        async with self._power_write_lock:
+            # Validate against the CURRENT snapshot's selectable range, read
+            # INSIDE the lock so a range that changed while we waited is
+            # honoured. The check is UNCONDITIONAL: a usable integer-watt
+            # [ceil(min_w), floor(max_w)] window must be present and contain the
+            # target. A miner that lost its snapshot or dropped both bounds to
+            # null (e.g. transitioned to no_session while we waited on the lock)
+            # has no valid range, so refuse BEFORE queuing onto the wear guard,
+            # skipping, or writing -- the miner is never energized blind.
+            if self.data is None:
+                return False
+            power = self.data.get("power") or {}
+            bounds = normalize_watt_bounds(power.get("selectable_min_w"),
+                                           power.get("selectable_max_w"))
+            if bounds is None or not (bounds[0] <= wanted_w <= bounds[1]):
+                return False
+            now = self.hass.loop.time()
+            # Backoff first: a prior failed write still cooling down must not be
+            # followed by a second sequential retry here.
+            if (self._wear.retry_after is not None
+                    and now < self._wear.retry_after):
+                self._wear.pending_w = wanted_w
+                self._arm_flush(self._wear.retry_after - now)
+                return False
+            applied = self._applied_in_poll
+            if applied is not None and applied[0] == self._poll_seq:
+                # An earlier lock-holder already wrote in THIS poll generation:
+                # the effective current limit is exactly what it wrote. Skip iff
+                # that is already at/below target -- coalescing concurrent equal
+                # calls to one PUT, but still writing a lower target after a
+                # higher write landed in the same generation.
+                if applied[1] <= wanted_w:
+                    return True
+                return await self._commit_power_locked(wanted_w)
+            # New poll generation (or nothing written yet this generation): rely
+            # on the live snapshot with NO deadband slack. Skip only when the
+            # live limit is known AND already at/below target AND our last write
+            # (if any) was too. A missing live limit, or one above target by
+            # even 1 W, forces the write.
+            live = snapshot_power_limit_w(self.data)
+            last = self._wear.last_sent_w
+            if (live is not None and live <= wanted_w
+                    and (last is None or last <= wanted_w)):
+                return True
+            return await self._commit_power_locked(wanted_w)
+
+    async def async_curtail(self, level: str,
+                            bypass_delay: Optional[bool] = None) -> None:
+        await self.api.curtail(level, bypass_delay)
+        await self.async_request_refresh()
+
+    async def async_reboot(self) -> None:
+        await self.api.reboot()
+        await self.async_request_refresh()
+
+    async def async_locate(self, enabled: bool,
+                           duration_s: Optional[int] = None) -> None:
+        await self.api.locate(enabled, duration_s)
+        await self.async_request_refresh()
+
+    async def async_clear_latch(self) -> None:
+        await self.api.clear_latch()
+        await self.async_request_refresh()
+
+    async def async_apply_profile(self, profile_id: str) -> None:
+        revision = self._current_revision()
+        if revision is None:
+            fresh = await self.api.get("/v1/settings")
+            revision = fresh.get("desired_revision")
+        if not isinstance(revision, int):
+            raise BridgeOSApiError("settings revision unavailable")
+        await self.api.apply_profile(profile_id, revision)
+        await self.async_request_refresh()
+
+    @callback
+    def async_shutdown_timers(self) -> None:
+        if self._wear_unsub is not None:
+            self._wear_unsub()
+            self._wear_unsub = None
+
+
+@dataclass
+class BridgeOSMinerRuntime:
+    coordinator: BridgeOSDataCoordinator
+    api: "ApiClient"
+    mac: str
+    base_url: str
+    read_only: bool
+
+    async def async_shutdown(self) -> None:
+        self.coordinator.async_shutdown_timers()
+
+
+@dataclass
+class BridgeOSZoneRuntime:
+    controller: "ZoneController"
+    member_entry_ids: list[str] = field(default_factory=list)
+
+    async def async_shutdown(self) -> None:
+        await self.controller.async_shutdown()
+
+
+def _opt(entry: "ConfigEntry", key: str, default: Any) -> Any:
+    if key in entry.options:
+        return entry.options[key]
+    return entry.data.get(key, default)
+
+
+async def async_setup_miner_entry(hass: HomeAssistant,
+                                  entry: "ConfigEntry") -> None:
+    """Validate identity (fail closed) and start a miner coordinator."""
+    tier = entry.data.get(CONF_AUTH_TIER, AUTH_TIER_OPEN_READ)
+    api = build_client(hass, entry.data, tier=tier)
+    try:
+        await api.validate_identity()
+        if tier == AUTH_TIER_ADMIN:
+            await api.login_admin()
+        elif tier == AUTH_TIER_VIEWER:
+            await api.verify_viewer_key()
+    except NotBridgeOSDeviceError as err:
+        raise ConfigEntryError(
+            "this device is not a BridgeOS miner; integration not loaded"
+        ) from err
+    except AuthFailed as err:
+        # Revoked admin password or viewer key: trigger HA's reauth flow.
+        raise ConfigEntryAuthFailed(str(err)) from err
+    except (CannotConnect, BridgeOSApiError) as err:
+        raise ConfigEntryNotReady(str(err)) from err
+
+    poll_interval = int(_opt(entry, CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL_S))
+    # Use .get so a missing saved MAC key never raises KeyError here: it becomes
+    # None and routes cleanly through fail-closed protected MAC validation
+    # (UpdateFailed on admin/viewer) or the host fallback on open_read.
+    saved_mac = entry.data.get(CONF_MAC)
+    coordinator = BridgeOSDataCoordinator(
+        hass, entry, api,
+        poll_interval=poll_interval,
+        mac=saved_mac,
+        read_only=(tier != AUTH_TIER_ADMIN),
+        tier=tier,
+        wear_min_interval=float(_opt(entry, CONF_WEAR_MIN_INTERVAL,
+                                     DEFAULT_WEAR_MIN_INTERVAL_S)),
+        wear_deadband=float(_opt(entry, CONF_WEAR_DEADBAND,
+                                 DEFAULT_WEAR_DEADBAND_W)),
+    )
+    await coordinator.async_config_entry_first_refresh()
+
+    hass.data[DOMAIN][entry.entry_id] = BridgeOSMinerRuntime(
+        coordinator=coordinator,
+        api=api,
+        mac=coordinator.stable_id,  # always non-empty (MAC or host-typed id)
+        base_url=entry.data.get(CONF_BASE_URL),
+        read_only=(tier != AUTH_TIER_ADMIN),
+    )
+
+
+async def async_setup_zone_entry(hass: HomeAssistant,
+                                 entry: "ConfigEntry") -> None:
+    """Build an in-memory heating-zone controller over member miners."""
+    from .zone import ZoneController
+
+    controller = ZoneController(hass, entry)
+    await controller.async_start()
+    hass.data[DOMAIN][entry.entry_id] = BridgeOSZoneRuntime(
+        controller=controller,
+        member_entry_ids=list(controller.member_entry_ids),
+    )

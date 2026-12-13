@@ -1,0 +1,101 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add BridgeOS",
+        "description": "Add a BridgeOS miner or create a heating / power zone.",
+        "menu_options": {
+          "miner": "Add a miner",
+          "zone": "Create a heating / power zone"
+        }
+      },
+      "miner": {
+        "title": "BridgeOS miner",
+        "description": "Connect to a BridgeOS miner on your network.",
+        "data": {
+          "host": "Host or IP address",
+          "port": "Port (optional)",
+          "use_tls": "Use HTTPS",
+          "verify_ssl": "Verify TLS certificate",
+          "auth_tier": "Access level",
+          "username": "Admin username",
+          "password": "Admin password",
+          "viewer_key": "Viewer API key (64 hex characters)"
+        }
+      },
+      "zone": {
+        "title": "BridgeOS heating / power zone",
+        "description": "Coordinate several BridgeOS miners as one heater and solar load. A miner already in another zone cannot be added here.",
+        "data": {
+          "zone_name": "Zone name",
+          "members": "Member miners",
+          "temperature_entity_id": "Temperature sensor or thermostat",
+          "zone_max_w": "Circuit / breaker limit (W, 0 = none)",
+          "max_room_cutoff_c": "Over-temperature cutoff (°C)",
+          "follow_climate_setpoint": "Follow the selected smart thermostat's setpoint",
+          "lead_offset_c": "Lead offset above the thermostat setpoint (°C)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate BridgeOS",
+        "description": "Enter the admin password or viewer key again, matching how this device was added.",
+        "data": {
+          "password": "Admin password",
+          "viewer_key": "Viewer key (64 hex characters)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the miner.",
+      "invalid_auth": "The admin password or viewer key was rejected.",
+      "invalid_viewer_key": "A viewer key must be 64 hexadecimal characters.",
+      "password_required": "An admin password is required for admin access.",
+      "mac_required": "This miner did not report a MAC address. A MAC is required for Admin and Viewer access so controls bind to the correct unit; use Open read access if the miner cannot report one.",
+      "member_in_other_zone": "One or more of the selected miners already belong to another zone."
+    },
+    "abort": {
+      "already_configured": "This miner is already configured.",
+      "not_bridgeos_device": "This device did not identify itself as a BridgeOS miner, so it was not added.",
+      "no_miners": "Add at least one BridgeOS miner before creating a zone.",
+      "reauth_successful": "Re-authentication was successful."
+    }
+  },
+  "options": {
+    "step": {
+      "miner_options": {
+        "title": "BridgeOS miner options",
+        "data": {
+          "poll_interval": "Poll interval (seconds)",
+          "wear_min_interval_s": "Minimum seconds between power-limit writes (flash wear guard)",
+          "wear_deadband_w": "Power-limit write deadband (W)"
+        }
+      },
+      "zone_options": {
+        "title": "BridgeOS zone options",
+        "data": {
+          "sensor_unavailable_policy": "Action when the temperature sensor is lost",
+          "sensor_stale_timeout_s": "Sensor stale timeout (seconds)",
+          "follow_climate_setpoint": "Follow the selected smart thermostat's setpoint",
+          "lead_offset_c": "Lead offset above the thermostat setpoint (°C)",
+          "wear_deadband_w": "Power-limit write deadband (W)"
+        }
+      }
+    }
+  },
+  "selector": {
+    "auth_tier": {
+      "options": {
+        "admin": "Admin (full control)",
+        "viewer": "Viewer key (read-only)",
+        "open_read": "Anonymous open-read (read-only)"
+      }
+    },
+    "sensor_policy": {
+      "options": {
+        "curtail_off": "Park all miners (curtail off)",
+        "drop_to_min_watts": "Hold active miners at minimum watts",
+        "hold_last_output": "Hold the last output and flag a fault"
+      }
+    }
+  }
+}
