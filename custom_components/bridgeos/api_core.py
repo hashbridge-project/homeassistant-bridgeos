@@ -31,17 +31,15 @@ from .scram import Challenge, build_verify_body, compute_proof
 
 JOB_POLL_BUDGET_S = 45.0
 _RUNNING_STATES = ("accepted", "running", "pending")
-# Terminal job statuses that the firmware treats as success.
+# Terminal job statuses that the firmware treats as success. Any other terminal
+# status, known refusal or not, is a failure (see ``job_failed``).
 _JOB_SUCCESS_STATES = frozenset({
     "applied", "already_applied", "updated", "deleted", "unchanged",
     "completed", "done", "statically_valid", "desired_saved", "saved",
     "rebooting", "reset", "read",
 })
-# Terminal (or final) job statuses that are failures/refusals.
-_JOB_FAILURE_STATES = frozenset({
-    "rejected", "refused", "unavailable", "failed", "busy", "conflict",
-    "indeterminate", "not_durable", "timeout", "error", "outcome_unknown",
-})
+# A pollable job path: exactly /v1/jobs/<instance>/<request_id>.
+_JOB_PATH_RE = re.compile(r"/v1/jobs/[^/?#\\\s]+/[^/?#\\\s]+")
 # Over HTTPS the firmware names the cookie ``__Secure-bridgeos_session``; over
 # plain HTTP it is ``bridgeos_session``. Capture whichever name was issued.
 _COOKIE_RE = re.compile(
@@ -367,12 +365,35 @@ def redact_pool_url(url: Any) -> Any:
 
 
 # --- Job polling helpers -----------------------------------------------------
+def _is_job_id(value: Any) -> bool:
+    return isinstance(value, (str, int)) and not isinstance(value, bool) \
+        and bool(value)
+
+
+def job_poll_path(data: Any) -> Optional[str]:
+    """The ``/v1/jobs/...`` path a write response can be polled at, if any.
+
+    Built from ``instance`` + ``request_id``/``job_id``, else taken from a
+    ``job_url``/``job`` path. Only a same-device jobs path is honoured: never an
+    absolute URL, and never one that could resolve outside ``/v1/jobs/``.
+    """
+    if not isinstance(data, dict):
+        return None
+    instance = data.get("instance")
+    request_id = data.get("request_id") or data.get("job_id")
+    if _is_job_id(instance) and _is_job_id(request_id):
+        return f"/v1/jobs/{quote(str(instance))}/{quote(str(request_id))}"
+    for key in ("job_url", "job"):
+        path = data.get(key)
+        if (isinstance(path, str) and _JOB_PATH_RE.fullmatch(path)
+                and not {".", ".."} & set(path.split("/"))):
+            return path
+    return None
+
+
 def job_admitted(data: Any) -> bool:
     """Whether a write response describes a queued (pollable) job."""
-    if not isinstance(data, dict):
-        return False
-    req_id = data.get("request_id") or data.get("job_id")
-    if not data.get("instance") or not req_id:
+    if job_poll_path(data) is None:
         return False
     return data.get("status") in _RUNNING_STATES or data.get("terminal") is False
 
@@ -381,8 +402,12 @@ def job_is_terminal(job: Any) -> bool:
     """Whether a polled job document is final."""
     if not isinstance(job, dict):
         return False
+    # An explicit flag wins over the status: ``terminal: false`` is never final,
+    # even with a status this client does not recognise as a running one.
     if job.get("terminal") is True:
         return True
+    if job.get("terminal") is False:
+        return False
     status = job.get("status")
     return status is not None and status not in _RUNNING_STATES
 
@@ -401,18 +426,15 @@ def _claims_pending_job(data: Any) -> bool:
 
 
 def job_failed(job: Any) -> bool:
-    """Whether a terminal job reports a refusal/failure rather than success."""
-    if not isinstance(job, dict):
+    """Whether a job did NOT finish in a known success state (fail closed).
+
+    Success needs a status in ``_JOB_SUCCESS_STATES``: a refusal, a missing or
+    unrecognised status, or a job still flagged ``terminal: false`` all count as
+    a failure, so an unconfirmed write is never reported as committed.
+    """
+    if not isinstance(job, dict) or job.get("terminal") is False:
         return True
-    status = job.get("status")
-    if status in _JOB_FAILURE_STATES:
-        return True
-    if status in _JOB_SUCCESS_STATES:
-        return False
-    # An unknown terminal status: trust an explicit error/skip, else accept.
-    if isinstance(job.get("error"), dict):
-        return True
-    return False
+    return job.get("status") not in _JOB_SUCCESS_STATES
 
 
 def job_reason(job: Any) -> Optional[str]:
@@ -745,39 +767,37 @@ class ApiClient:
                 f"{method} {path} -> HTTP {resp.status} "
                 f"{data.get('error', {}).get('code', '')}"
             )
-        if not job_admitted(data):
-            # Not a pollable job. A synchronous terminal success (e.g. a 200
-            # ``locate`` that is not a job at all) is returned unchanged. But a
+        job_path = job_poll_path(data)
+        if resp.status == 202 and data.get("terminal") is True:
+            # Already finished: no polling needed, but only a known success
+            # state counts (a refusal keeps its reason for the caller).
+            return _require_job_success(method, path, data)
+        if not (job_admitted(data)
+                or (resp.status == 202 and job_path is not None)):
+            # Not a pollable job. A synchronous reply (e.g. a 200 ``locate``
+            # that is not a job at all) is returned unchanged. But a
             # 202/Accepted acknowledgement -- or any body that advertises a
             # still-running job -- carrying no pollable instance/request_id is
             # malformed: fail CLOSED instead of returning an unpolled ``{}`` as
-            # if the async write had committed, unless the body is itself an
-            # already-terminal success.
-            terminal_success = job_is_terminal(data) and not job_failed(data)
-            if ((resp.status == 202 or _claims_pending_job(data))
-                    and not terminal_success):
+            # if the async write had committed.
+            if resp.status == 202 or _claims_pending_job(data):
                 raise BridgeOSApiError(
                     f"{method} {path} -> HTTP {resp.status}: async job "
                     "acknowledgement lacks a pollable instance/request_id"
                 )
             return data
-        instance = data["instance"]
-        request_id = data.get("request_id") or data.get("job_id")
-        job_path = f"/v1/jobs/{quote(str(instance))}/{quote(str(request_id))}"
         deadline = self._clock() + budget_s
         step = 0
-        last_job: dict = data
         while self._clock() < deadline:
             wait = 0.25 if step == 0 else 0.5 if step == 1 else 1.0
             step += 1
             await self._sleep(wait)
             job = (await self.request("GET", job_path)).data
             if isinstance(job, dict):
-                last_job = job
                 if job_is_terminal(job):
                     return _require_job_success(method, path, job)
         raise BridgeOSApiError(
-            f"{method} {path}: job {instance}/{request_id} did not finish "
+            f"{method} {path}: job {job_path} did not finish "
             f"within {budget_s:.0f}s (nothing resent)"
         )
 

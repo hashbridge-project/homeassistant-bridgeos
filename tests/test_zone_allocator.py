@@ -7,6 +7,7 @@ from custom_components.bridgeos.zone_allocator import (
     MinerCommand,
     PIThermostat,
     ZoneAllocator,
+    live_over_cap,
 )
 
 
@@ -186,3 +187,46 @@ class ScheduleAwareAllocatorTests(unittest.TestCase):
         allocator = ZoneAllocator()
         members = [MinerInfo("a", False, 0.0, 0.0, False, reachable=False)]
         self.assertEqual(allocator.force_off(members, 0), [])
+
+    def test_hold_min_parks_running_miner_without_bounds(self):
+        # RO-2: a reachable miner with no usable bounds cannot be throttled to
+        # min_w, so it is parked rather than left drawing unknown watts blind.
+        def hold(**kw):
+            member = MinerInfo("a", False, 0.0, 0.0, **kw)
+            return ZoneAllocator().hold_min([member], 0, cap_w=5000)
+
+        self.assertEqual(hold(curtailed=False),
+                         [MinerCommand(mac="a", park=True)])
+        self.assertEqual(hold(curtailed=True), [])
+        self.assertEqual(hold(curtailed=False, reachable=False), [])
+
+    def test_live_over_cap_sums_running_members(self):
+        # RO-2: the cap is a zone total, so two limits that each fit can
+        # still breach it together. Parked and latched members draw nothing.
+        members = [
+            MinerInfo("a", True, 1000, 3000, False, desired_w=1400),
+            MinerInfo("b", True, 1000, 3000, False, desired_w=1300),
+            MinerInfo("c", True, 1000, 3000, True, desired_w=3000),
+            MinerInfo("d", False, 1000, 3000, False, desired_w=3000),
+        ]
+        self.assertEqual(live_over_cap(members, 2700), {})
+        self.assertEqual(live_over_cap(members, 2500), {"a": 1400, "b": 1300})
+
+    def test_live_over_cap_measured_draw(self):
+        # A known limit governs normally; the measured draw stands in when the
+        # limit is unknown, and is always considered when asked for.
+        known = [MinerInfo("a", True, 1000, 3000, False, desired_w=1400,
+                           draw_w=2000)]
+        unknown = [MinerInfo("a", True, 1000, 3000, False, draw_w=2000)]
+        self.assertEqual(live_over_cap(known, 1500), {})
+        self.assertEqual(live_over_cap(known, 1500, measured=True), {"a": 2000})
+        self.assertEqual(live_over_cap(unknown, 1500), {"a": 2000})
+
+    def test_abandoned_start_is_eligible_again_immediately(self):
+        allocator = ZoneAllocator()
+        members = [MinerInfo("a", True, 1000, 3000, True)]
+        self.assertTrue(allocator.allocate(1500, members, 0)[0].wake)
+        self.assertFalse(allocator.allocate(1500, members, 15)[0].wake)
+        allocator.abandon_start("a", 16)
+        self.assertNotIn("a", allocator.active_macs())
+        self.assertTrue(allocator.allocate(1500, members, 30)[0].wake)

@@ -106,6 +106,14 @@ power-limit writes pass through a coalescer (default: at most one write per
 target, which is flushed automatically once the interval elapses. Mining
 on/off (curtail) bypasses the guard and acts immediately.
 
+A zone also bypasses the interval when its running miners exceed the breaker or
+budget cap: the reduction is written at once, and a miner that cannot be
+reduced is parked. An automation that lowers **Zone Power Budget** often can
+therefore write to flash more often than the interval, so step the budget
+coarsely. Zone targets still waiting in the guard are cancelled when the cap
+drops, a miner is parked, or the sensor is lost. Your own **Power Limit** edits
+stay queued, and are saved even while a schedule power window is active.
+
 ## Schedule services
 Four domain services edit a miner's on-board schedule. Each targets one or more
 Admin miners by `config_entry_id`, `device_id` or `entity_id`; a read-only

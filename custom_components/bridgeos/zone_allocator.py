@@ -144,6 +144,8 @@ class MinerInfo:
     # (``curtail: off``) even when it is ``healthy=False`` because its
     # selectable watt bounds are missing/invalid -- a park needs no bounds.
     reachable: bool = True
+    # The measured live draw in watts, when the snapshot reports one.
+    draw_w: float | None = None
 
 
 def _is_pinned(m: "MinerInfo") -> bool:
@@ -171,6 +173,28 @@ def _held_draw(m: "MinerInfo") -> float:
             and m.desired_w > 0):
         return max(m.min_w, float(m.desired_w))
     return m.min_w
+
+
+def live_over_cap(members: list["MinerInfo"], cap_w: float,
+                  measured: bool = False) -> dict[str, float]:
+    """Live watts per running member when their total breaches ``cap_w``.
+
+    Returns ``{}`` while the running members fit the cap. Each is counted at the
+    power limit in force (see :func:`_held_draw`), or at its measured draw when
+    that limit is unknown. ``measured`` also counts a draw above a known limit;
+    it is off for normal modulation, where a miner jittering a few watts over
+    its limit would otherwise bypass the flash wear guard on every tick.
+    """
+    live: dict[str, float] = {}
+    for m in members:
+        if not (m.healthy and m.reachable) or m.curtailed or m.schedule_paused:
+            continue
+        watts = _held_draw(m)
+        if (m.draw_w is not None and math.isfinite(m.draw_w)
+                and (measured or m.desired_w is None)):
+            watts = max(watts, float(m.draw_w))
+        live[m.mac] = watts
+    return live if sum(live.values()) > cap_w + 1e-9 else {}
 
 
 @dataclass(frozen=True)
@@ -303,6 +327,16 @@ class ZoneAllocator:
             if not self._on.get(mac, False):
                 self._changed_at[mac] = eligible
 
+    def abandon_start(self, mac: str, now: float) -> None:
+        """Forget a start that never fired, so the next tick can reissue it.
+
+        The miner never ran, so there is no rest period to honour.
+        """
+        if mac in self._on:
+            self._on[mac] = False
+            self._changed_at[mac] = (
+                now - max(self.min_on_s, self.min_off_s) - 1.0)
+
     def force_off(self, members: list[MinerInfo], now: float) -> list[MinerCommand]:
         """Park every healthy miner immediately, bypassing dwell and stagger.
 
@@ -349,7 +383,8 @@ class ZoneAllocator:
         so a running pinned miner is PARKED outright instead of being left
         drawing an uncontrollable power-window wattage while the room
         temperature is unknown -- and it certainly cannot be left running above
-        the cap.
+        the cap. The same goes for a running miner whose selectable bounds are
+        missing or invalid: there is no ``min_w`` to hold it at.
         """
         members = _normalize_members(members)
         for m in members:
@@ -373,15 +408,19 @@ class ZoneAllocator:
             else:
                 self._set_state(m.mac, False, now)
                 commands.append(MinerCommand(mac=m.mac, park=True))
-        # A schedule-pinned miner cannot be dropped to min_w, so park it while
-        # it still live-hashes (retrying against the LIVE snapshot like
-        # force_off), never leaving it uncontrolled or over the cap. A confirmed
-        # parked one simply stops being tracked.
+        # A schedule-pinned miner, or one without usable bounds, cannot be
+        # dropped to min_w, so park it while it still live-hashes (retrying
+        # against the LIVE snapshot like force_off), never leaving it
+        # uncontrolled or over the cap. A confirmed parked one simply stops
+        # being tracked.
         for m in members:
-            if m.reachable and _is_pinned(m) and not m.curtailed:
+            if not (_is_pinned(m)
+                    or normalize_watt_bounds(m.min_w, m.max_w) is None):
+                continue
+            if m.reachable and not m.curtailed:
                 self._set_state(m.mac, False, now)
                 commands.append(MinerCommand(mac=m.mac, park=True))
-            elif _is_pinned(m) and m.curtailed:
+            elif m.curtailed:
                 self._on[m.mac] = False
         return commands
 

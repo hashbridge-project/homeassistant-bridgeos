@@ -1,5 +1,6 @@
 """Zone integration regressions. Run with Home Assistant Core installed."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from custom_components.bridgeos.api_core import ApiClient, BridgeOSJobError
 from custom_components.bridgeos.schedules import ScheduleError
 from custom_components.bridgeos.const import (
     DOMAIN,
+    FIRMWARE_NAME,
     POLICY_DROP_TO_MIN,
     POLICY_HOLD_LAST,
     PRESET_ECO,
@@ -26,6 +28,7 @@ from custom_components.bridgeos.const import (
     ZONE_PLATFORMS,
 )
 from custom_components.bridgeos.coordinator import BridgeOSDataCoordinator
+from custom_components.bridgeos.zone_allocator import MinerCommand
 
 NOW = datetime(2026, 3, 1, tzinfo=UTC)
 
@@ -595,3 +598,303 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cancelled, [True])
         self.assertIsNone(self.coord._wear_unsub)
         self.assertIsNone(self.coord._wear.pending_w)
+
+    # ---- RO-2 race / hard-cap regressions ---------------------------------
+    def _window(self, watts):
+        self._schedules_doc(active_rule=1, power_window_w=watts,
+                            effective_action={"kind": "power_cap_w",
+                                              "watts": watts})
+
+    async def _queue_zone_write(self):
+        """Commit 1,500 W at t=0, then leave a 3,762 W zone target queued."""
+        await self.coord.async_set_power_limit(1500)
+        self.now = 10
+        await self.coord.async_set_power_limit(3762)
+        self.assertEqual(self.coord._wear.pending_w, 3762)
+        self.assertEqual(self.watts, [1500])
+
+    def _fail_settings_writes(self):
+        async def submit(method, path, payload):
+            if path == "/v1/settings":
+                raise BridgeOSJobError("refused", status="rejected")
+            return await self.submit(method, path, payload)
+
+        self.coord.api.submit_and_await = submit
+
+    async def test_hold_last_cancels_queued_zone_write_on_cap_drop(self):
+        self.zone.sensor_policy = POLICY_HOLD_LAST
+        self.zone._last_cap = 3762
+        await self._queue_zone_write()
+        self.zone.budget_w = 1500
+        await self.tick(15, "unknown")
+        self.assertEqual(self.levels, [])  # 1,500 W live still fits the cap
+        self.now = 61
+        await self.coord._flush_pending(None)
+        self.assertEqual(self.watts, [1500])
+
+    async def test_safety_states_cancel_queued_zone_write(self):
+        async def hold_last():
+            self.zone.sensor_policy = POLICY_HOLD_LAST
+            await self.tick(15, "unknown")
+
+        async def hvac_off():
+            await self.zone.async_set_hvac_mode("off")
+            await self.drain()
+
+        async def cutoff():
+            await self.tick(15, 95)
+
+        async def drop_to_min():
+            self.zone.sensor_policy = POLICY_DROP_TO_MIN
+            await self.tick(15, "unknown")
+
+        for enter in (hold_last, hvac_off, cutoff, drop_to_min):
+            with self.subTest(enter.__name__):
+                self.setUp()
+                await self._queue_zone_write()
+                await enter()
+                self.now = 61
+                await self.coord._flush_pending(None)
+                self.assertNotIn(3762, self.watts)
+
+    async def test_parked_member_drops_its_queued_zone_write(self):
+        await self._queue_zone_write()
+        await self.zone._dispatch([MinerCommand(self.coord.stable_id, park=True)],
+                                  {self.coord.stable_id: self.coord})
+        await self.drain()
+        self.now = 61
+        await self.coord._flush_pending(None)
+        self.assertEqual(self.watts, [1500])
+
+    async def test_cap_drop_revokes_zone_write_waiting_on_the_lock(self):
+        # The wear guard already dispatched 3,762 W, but the PUT is still
+        # waiting for the write lock when the cap drops.
+        self.zone.sensor_policy = POLICY_HOLD_LAST
+        self.zone._last_cap = 3762
+        self.coord.data["settings"]["power_limit_w"] = 1500
+        async with self.coord._power_write_lock:
+            write = asyncio.create_task(self.coord.async_set_power_limit(3762))
+            await asyncio.sleep(0)
+            self.zone.budget_w = 1500
+            await self.tick(15, "unknown")
+        await write
+        self.assertEqual(self.watts, [])
+        # The revoked write must not wedge the guard.
+        await self.coord.async_set_power_limit(1200)
+        self.assertEqual(self.watts, [1200])
+
+    async def test_cap_drop_keeps_queued_operator_edit(self):
+        self.zone.sensor_policy = POLICY_HOLD_LAST
+        self.zone._last_cap = 3762
+        await self.coord.async_set_power_limit(1500)
+        self.now = 10
+        await self.coord.async_set_power_limit(1300, user_initiated=True)
+        self.zone.budget_w = 1500
+        await self.tick(15, "unknown")
+        self.now = 61
+        await self.coord._flush_pending(None)
+        self.assertEqual(self.watts, [1500, 1300])
+
+    async def test_wake_aborts_when_power_window_expires_first(self):
+        self.coord.data["curtail"] = {"level": "off"}
+        self.zone.budget_w = 1500
+        self._window(1500)
+        await self.zone._async_control()  # queues a wake with watts=None
+        self.assertEqual(len(self.tasks), 1)
+        self._schedules_doc()  # the window expires before the wake fires
+        await self.drain()
+        self.assertEqual(self.levels, [])  # saved base is 3,762 W: not resumed
+        # The very next tick allocates and pre-writes a limit within the cap.
+        await self.tick(15, 19)
+        self.assertEqual(self.watts, [1500])
+        self.assertEqual(self.levels, ["none"])
+
+    async def test_wake_requires_a_current_allocation_within_the_cap(self):
+        mac = self.coord.stable_id
+        for targets in ({}, {mac: 1800}):
+            with self.subTest(targets=targets):
+                self.setUp()
+                self.coord.data["curtail"] = {"level": "off"}
+                self.zone._last_cap = 1500
+                self.zone.demand_w = 1500
+                self.zone._target_active = {mac}
+                self.zone._target_watts = targets
+                # 1,800 W was allocated when the start was queued; it is stale.
+                await self.zone._do_wake(self.coord, mac, 1800,
+                                         self.zone._safety_epoch)
+                self.assertEqual(self.watts, [])
+                self.assertEqual(self.levels, [])
+
+    async def test_drop_to_min_over_cap_bypasses_wear_timer(self):
+        self.zone.sensor_policy = POLICY_DROP_TO_MIN
+        await self.coord.async_set_power_limit(3000)
+        self.zone.budget_w = 1500
+        await self.tick(10, "unavailable")
+        self.assertEqual(self.watts, [3000, 1000])
+        self.assertEqual(self.levels, [])
+
+    async def test_drop_to_min_uses_measured_draw_when_limit_unknown(self):
+        self.zone.sensor_policy = POLICY_DROP_TO_MIN
+        await self.coord.async_set_power_limit(3000)
+        self.zone.budget_w = 1500
+        del self.coord.data["settings"]["power_limit_w"]
+        self.coord.data["power"]["watts"] = 2990
+        await self.tick(10, "unavailable")
+        self.assertEqual(self.watts, [3000, 1000])
+
+    async def test_drop_to_min_over_cap_parks_when_write_fails(self):
+        self.zone.sensor_policy = POLICY_DROP_TO_MIN
+        self.zone.budget_w = 1500
+        self._fail_settings_writes()
+        await self.tick(10, "unavailable")
+        self.assertEqual(self.watts, [])
+        self.assertEqual(self.levels, ["off"])
+
+    async def test_drop_to_min_within_cap_keeps_wear_guard(self):
+        self.zone.sensor_policy = POLICY_DROP_TO_MIN
+        await self.coord.async_set_power_limit(3000)
+        await self.tick(10, "unavailable")
+        self.assertEqual(self.watts, [3000])
+        self.assertEqual(self.coord._wear.pending_w, 1000)
+
+    async def test_drop_to_min_parks_running_miner_without_bounds(self):
+        self.zone.sensor_policy = POLICY_DROP_TO_MIN
+        self.coord.data["power"] = {"selectable_min_w": None,
+                                    "selectable_max_w": None}
+        await self.tick(0, "unavailable")
+        self.assertEqual(self.levels, ["off"])
+
+    async def test_lowered_budget_applies_immediately(self):
+        await self.coord.async_set_power_limit(3000)
+        self.now = 10
+        await self.zone.async_set_budget_w(1500)
+        await self.drain()
+        self.assertEqual(self.watts, [3000, 1500])
+        self.assertEqual(self.levels, [])
+
+    async def test_window_opening_behind_the_lock_aborts_zone_write(self):
+        for name in ("async_set_power_limit", "async_apply_limit_now"):
+            with self.subTest(name):
+                self.setUp()
+                async with self.coord._power_write_lock:
+                    write = asyncio.create_task(getattr(self.coord, name)(1500))
+                    await asyncio.sleep(0)
+                    self._window(2000)
+                self.assertFalse(await write)
+                self.assertEqual(self.watts, [])
+                self.assertIsNone(self.coord._wear.pending_w)
+                # Once the window closes the guard dispatches again.
+                self._schedules_doc()
+                await self.coord.async_set_power_limit(1500)
+                self.assertEqual(self.watts, [1500])
+
+    async def test_window_seen_by_undelivered_poll_aborts_zone_write(self):
+        # The poll has read the open window but has not yet delivered its
+        # snapshot (it is still fetching profiles) when the lock frees up.
+        async def fetch_schedules():
+            return {"enabled": True, "rules": [],
+                    "status": {"clock": {"state": "synced"},
+                               "power_window_w": 2000}}
+
+        self.coord.api.fetch_schedules = fetch_schedules
+        async with self.coord._power_write_lock:
+            write = asyncio.create_task(self.coord.async_apply_limit_now(1500))
+            await asyncio.sleep(0)
+            await self.coord._attach_schedules({"curtail": {"level": "none"}})
+        self.assertFalse(await write)
+        self.assertEqual(self.watts, [])
+
+    async def test_window_opening_during_revision_fetch_aborts_zone_write(self):
+        del self.coord.data["settings"]["desired_revision"]
+
+        async def get(path):
+            self.assertEqual(path, "/v1/settings")
+            self._window(2000)
+            return {"desired_revision": 1}
+
+        self.coord.api.get = get
+        self.assertFalse(await self.coord.async_apply_limit_now(1500))
+        self.assertEqual(self.watts, [])
+
+    async def test_operator_write_behind_the_lock_survives_window(self):
+        async with self.coord._power_write_lock:
+            write = asyncio.create_task(
+                self.coord.async_set_power_limit(1500, user_initiated=True))
+            await asyncio.sleep(0)
+            self._window(2000)
+        await write
+        self.assertEqual(self.watts, [1500])
+
+    async def test_second_operator_edit_survives_power_window(self):
+        await self.coord.async_set_power_limit(2000, user_initiated=True)
+        self.now = 10
+        await self.coord.async_set_power_limit(2500, user_initiated=True)
+        self._window(1800)
+        cancelled = Mock()
+        self.coord._wear_unsub = cancelled
+        self.coord.api.fetch_schedules = AsyncMock(
+            return_value=self.coord.data["schedules_doc"])
+        await self.coord._attach_schedules(self.coord.data)
+        await self.coord.async_set_power_limit(1200)  # suppressed zone write
+        cancelled.assert_not_called()
+        self.assertEqual(self.coord._wear.pending_w, 2500)
+        self.now = 61
+        await self.coord._flush_pending(None)
+        self.assertEqual(self.watts, [2000, 2500])
+        self.assertFalse(self.coord._pending_user_initiated)
+
+    async def test_failed_operator_edit_is_retried_during_window(self):
+        self._window(1800)
+        self._fail_settings_writes()
+        await self.coord.async_set_power_limit(2000, user_initiated=True)
+        self.assertEqual(self.watts, [])
+        self.coord.api.submit_and_await = self.submit
+        self.now = 16
+        await self.coord._flush_pending(None)
+        self.assertEqual(self.watts, [2000])
+
+    async def test_operator_edit_queued_behind_first_write_is_armed(self):
+        # No write has ever been committed, so the second edit has no due time
+        # of its own; finishing (or skipping) the first must arm its flush.
+        async with self.coord._power_write_lock:
+            first = asyncio.create_task(
+                self.coord.async_set_power_limit(3762, user_initiated=True))
+            await asyncio.sleep(0)
+            await self.coord.async_set_power_limit(2500, user_initiated=True)
+        await first  # already in force: no PUT
+        self.assertEqual(self.watts, [])
+        self.coord._arm_flush.assert_called_with(60)
+        self.now = 60
+        await self.coord._flush_pending(None)
+        self.assertEqual(self.watts, [2500])
+
+    async def test_zone_target_replacing_operator_edit_is_not_operator_owned(self):
+        await self.coord.async_set_power_limit(2000, user_initiated=True)
+        self.now = 10
+        await self.coord.async_set_power_limit(2500, user_initiated=True)
+        await self.coord.async_set_power_limit(1200)  # latest target wins
+        self._window(1800)
+        self.now = 61
+        await self.coord._flush_pending(None)
+        self.assertEqual(self.watts, [2000])
+
+    async def test_delivered_poll_hands_window_state_to_the_snapshot(self):
+        # Once the snapshot is delivered it alone decides: a window seen by an
+        # earlier poll must not keep suppressing zone writes after it closes.
+        async def fetch_schedules():
+            return {"enabled": True, "rules": [],
+                    "status": {"clock": {"state": "synced"},
+                               "power_window_w": 2000}}
+
+        self.coord._jittered = True
+        self.coord.tier = "admin"
+        self.coord._verify_mac = Mock()
+        self.coord.api.get_snapshot = AsyncMock(return_value={
+            **self.coord.data, "identity": {"name": FIRMWARE_NAME}})
+        self.coord.api.get_latch = AsyncMock(return_value={})
+        self.coord.api.fetch_profiles = AsyncMock(return_value=None)
+        self.coord.api.fetch_schedules = fetch_schedules
+        polled = await self.coord._async_update_data()
+        self.assertTrue(self.coord._schedule_owns_watts(polled))
+        await self.coord.async_set_power_limit(1500)  # self.data: no window
+        self.assertEqual(self.watts, [1500])

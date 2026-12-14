@@ -13,8 +13,11 @@ from custom_components.bridgeos.api_core import (
     AUTH_TIER_VIEWER,
     ApiClient,
     BridgeOSApiError,
+    BridgeOSJobError,
     ScheduleValidationError,
     TransportResponse,
+    job_failed,
+    job_is_terminal,
 )
 from custom_components.bridgeos.schedules import (
     ScheduleError,
@@ -229,6 +232,75 @@ class ApiScheduleTests(unittest.IsolatedAsyncioTestCase):
         client = _admin_client(transport)
         result = await client.submit_and_await("PUT", "/v1/settings", {})
         self.assertEqual(result["status"], "applied")
+
+    # ---- RO-2: async acknowledgements fail closed -------------------------
+    async def _submit(self, ack, *jobs):
+        """Submit a write answered 202 ``ack``; polls then return ``jobs``."""
+        self.polled = []
+        pending = list(jobs)
+
+        async def transport(method, path, *, json_body=None, headers=None):
+            if method == "PUT":
+                return TransportResponse(202, ack)
+            self.polled.append(path)
+            return TransportResponse(200, pending.pop(0))
+
+        return await _admin_client(transport).submit_and_await(
+            "PUT", "/v1/settings", {})
+
+    async def test_202_without_handle_needs_explicit_terminal_success(self):
+        for body in ({"status": "queued", "terminal": False},
+                     {"status": "queued"},
+                     {"status": "applied"},
+                     {"status": "applied", "terminal": False},
+                     {"terminal": True},
+                     {"status": "mystery", "terminal": True},
+                     {"instance": True, "request_id": "r1", "status": "queued"},
+                     {"job_url": "https://elsewhere/v1/jobs/miner/r1"},
+                     {"job": "/v1/jobs/../settings"}):
+            with self.subTest(body=body):
+                with self.assertRaises(BridgeOSApiError):
+                    await self._submit(body)
+                self.assertEqual(self.polled, [])
+
+    async def test_202_terminal_refusal_keeps_its_reason(self):
+        with self.assertRaises(BridgeOSJobError) as ctx:
+            await self._submit({"status": "rejected", "terminal": True,
+                                "reason": "revision_conflict"})
+        self.assertEqual(ctx.exception.reason, "revision_conflict")
+
+    async def test_202_with_handle_is_polled_whatever_its_status(self):
+        done = {"status": "applied", "terminal": True}
+        for ack in ({"instance": "miner", "request_id": "r1"},
+                    {"instance": "miner", "job_id": "r1", "status": "queued"},
+                    {"job_url": "/v1/jobs/miner/r1", "status": "queued"},
+                    {"job": "/v1/jobs/miner/r1", "terminal": False}):
+            with self.subTest(ack=ack):
+                self.assertEqual(await self._submit(ack, done), done)
+                self.assertEqual(self.polled, ["/v1/jobs/miner/r1"])
+
+    async def test_explicit_non_terminal_job_keeps_polling(self):
+        ack = {"instance": "miner", "request_id": "r1", "status": "accepted"}
+        done = {"status": "applied", "terminal": True}
+        result = await self._submit(
+            ack, {"status": "queued", "terminal": False},
+            {"status": "saved", "terminal": False}, done)
+        self.assertEqual(result, done)
+        self.assertEqual(len(self.polled), 3)
+
+    async def test_unknown_terminal_job_status_is_a_failure(self):
+        ack = {"instance": "miner", "request_id": "r1", "status": "accepted"}
+        with self.assertRaises(BridgeOSJobError):
+            await self._submit(ack, {"status": "mystery", "terminal": True})
+
+    def test_job_state_helpers_fail_closed(self):
+        self.assertFalse(job_is_terminal({"status": "queued", "terminal": False}))
+        self.assertFalse(job_is_terminal({"status": "applied", "terminal": False}))
+        self.assertTrue(job_is_terminal({"status": "applied"}))
+        self.assertTrue(job_failed({"status": "mystery", "terminal": True}))
+        self.assertTrue(job_failed({"status": "applied", "terminal": False}))
+        self.assertTrue(job_failed({"terminal": True}))
+        self.assertFalse(job_failed({"status": "applied", "terminal": True}))
 
 
 class ExtractScheduleStateTests(unittest.TestCase):

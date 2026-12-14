@@ -161,6 +161,15 @@ class WearGuard:
             self.pending_w = watts
         self.retry_after = now + max(0.0, retry_backoff_s)
 
+    def note_aborted(self) -> None:
+        """A dispatched write was called off before it was sent.
+
+        Nothing was committed and nothing failed: just stop treating it as in
+        flight, so later requests and flushes can dispatch again.
+        """
+        self._in_flight = False
+        self._in_flight_w = None
+
     def note_external_commit(self, watts: float, now: float) -> None:
         """Record a watt commit that happened outside the guard."""
         self.last_sent_w = watts
