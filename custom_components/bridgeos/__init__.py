@@ -31,10 +31,11 @@ async def async_setup_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> bool
 
     hass.data.setdefault(DOMAIN, {})
     if entry.data.get("entry_type") == ENTRY_TYPE_ZONE:
-        await async_setup_zone_entry(hass, entry)
+        runtime = await async_setup_zone_entry(hass, entry)
         await hass.config_entries.async_forward_entry_setups(
             entry, list(ZONE_PLATFORMS)
         )
+        await runtime.controller.async_start()
     else:
         await async_setup_miner_entry(hass, entry)
         await hass.config_entries.async_forward_entry_setups(

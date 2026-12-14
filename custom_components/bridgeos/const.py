@@ -59,6 +59,7 @@ CONF_ZONE_MAX_W: Final = "zone_max_w"
 CONF_MAX_ROOM_CUTOFF_C: Final = "max_room_cutoff_c"
 CONF_SENSOR_STALE_TIMEOUT: Final = "sensor_stale_timeout_s"
 CONF_SENSOR_UNAVAILABLE_POLICY: Final = "sensor_unavailable_policy"
+CONF_REGULATION_MODE: Final = "regulation_mode"
 CONF_MIN_ON_S: Final = "min_on_s"
 CONF_MIN_OFF_S: Final = "min_off_s"
 CONF_STAGGER_START_S: Final = "stagger_start_s"
@@ -73,7 +74,7 @@ MAX_POLL_INTERVAL_S: Final = 60
 DEFAULT_WEAR_MIN_INTERVAL_S: Final = 60
 DEFAULT_WEAR_DEADBAND_W: Final = 25.0
 
-DEFAULT_SENSOR_STALE_TIMEOUT_S: Final = 300
+DEFAULT_SENSOR_STALE_TIMEOUT_S: Final = 0
 DEFAULT_MIN_ON_S: Final = 600
 DEFAULT_MIN_OFF_S: Final = 600
 DEFAULT_STAGGER_START_S: Final = 10
@@ -92,6 +93,12 @@ POLICY_CURTAIL_OFF: Final = "curtail_off"
 POLICY_DROP_TO_MIN: Final = "drop_to_min_watts"
 POLICY_HOLD_LAST: Final = "hold_last_output"
 SENSOR_POLICIES: Final = (POLICY_CURTAIL_OFF, POLICY_DROP_TO_MIN, POLICY_HOLD_LAST)
+
+# --- Zone regulation ---------------------------------------------------------
+REGULATION_THROTTLE_THEN_CURTAIL: Final = "throttle_then_curtail"
+REGULATION_THROTTLE_ONLY: Final = "throttle_only"
+REGULATION_MODES: Final = (REGULATION_THROTTLE_THEN_CURTAIL, REGULATION_THROTTLE_ONLY)
+CURTAIL_OVERSHOOT_C: Final = 0.75
 
 # --- Climate presets ---------------------------------------------------------
 PRESET_COMFORT: Final = "Comfort"

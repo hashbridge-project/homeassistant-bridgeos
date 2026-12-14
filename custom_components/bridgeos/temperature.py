@@ -4,9 +4,8 @@ Pure standard-library logic (plain dicts in, numbers out) so it is unit-testable
 without Home Assistant. A heating zone may follow either:
 
 * a plain temperature ``sensor.*`` (numeric state + unit attribute), or
-* an existing smart thermostat ``climate.*`` (e.g. Ecobee, Nest, Honeywell,
-  Zigbee / Z-Wave / Matter), whose ``state`` is an HVAC mode and whose live
-  ambient temperature lives in ``attributes.current_temperature``.
+* an existing smart thermostat ``climate.*``, whose ``state`` is an HVAC mode
+  and whose ambient temperature lives in ``attributes.current_temperature``.
 
 All temperatures are normalised to internal degrees Celsius.
 """

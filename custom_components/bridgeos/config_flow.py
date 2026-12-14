@@ -39,6 +39,7 @@ from .const import (
     CONF_PASSWORD,
     CONF_POLL_INTERVAL,
     CONF_PORT,
+    CONF_REGULATION_MODE,
     CONF_SENSOR_STALE_TIMEOUT,
     CONF_SENSOR_UNAVAILABLE_POLICY,
     CONF_TEMPERATURE_ENTITY,
@@ -65,10 +66,17 @@ from .const import (
     MAX_POLL_INTERVAL_S,
     MIN_LEAD_OFFSET_C,
     MIN_POLL_INTERVAL_S,
+    REGULATION_MODES,
+    REGULATION_THROTTLE_THEN_CURTAIL,
     SENSOR_POLICIES,
 )
 from .scram import is_valid_viewer_key
 from .zone_allocator import find_membership_conflict
+
+
+def _regulation_selector():
+    return selector.SelectSelector(selector.SelectSelectorConfig(
+        options=list(REGULATION_MODES), translation_key="regulation_mode"))
 
 
 def _base_url(host: str, port, use_tls: bool) -> str:
@@ -248,6 +256,8 @@ class BridgeOSConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_TEMPERATURE_ENTITY:
                         user_input.get(CONF_TEMPERATURE_ENTITY),
                     CONF_ZONE_MAX_W: user_input.get(CONF_ZONE_MAX_W, 0),
+                    CONF_REGULATION_MODE: user_input.get(
+                        CONF_REGULATION_MODE, REGULATION_THROTTLE_THEN_CURTAIL),
                     CONF_MAX_ROOM_CUTOFF_C: user_input.get(
                         CONF_MAX_ROOM_CUTOFF_C, DEFAULT_MAX_ROOM_CUTOFF_AIR_C),
                     CONF_FOLLOW_CLIMATE_SETPOINT: user_input.get(
@@ -267,6 +277,8 @@ class BridgeOSConfigFlow(ConfigFlow, domain=DOMAIN):
                     multiple=True)),
             vol.Optional(CONF_TEMPERATURE_ENTITY): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain=["sensor", "climate"])),
+            vol.Optional(CONF_REGULATION_MODE, default=REGULATION_THROTTLE_THEN_CURTAIL):
+                _regulation_selector(),
             vol.Optional(CONF_ZONE_MAX_W, default=0): selector.NumberSelector(
                 selector.NumberSelectorConfig(min=0, max=200000, step=10,
                                               mode=selector.NumberSelectorMode.BOX)),
@@ -368,6 +380,9 @@ class BridgeOSOptionsFlow(OptionsFlow):
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
         schema = vol.Schema({
+            vol.Optional(CONF_REGULATION_MODE, default=self._cur(
+                CONF_REGULATION_MODE, REGULATION_THROTTLE_THEN_CURTAIL)):
+                _regulation_selector(),
             vol.Optional(CONF_SENSOR_UNAVAILABLE_POLICY, default=self._cur(
                 CONF_SENSOR_UNAVAILABLE_POLICY, SENSOR_POLICIES[0])):
                 selector.SelectSelector(selector.SelectSelectorConfig(
@@ -376,7 +391,7 @@ class BridgeOSOptionsFlow(OptionsFlow):
             vol.Optional(CONF_SENSOR_STALE_TIMEOUT, default=self._cur(
                 CONF_SENSOR_STALE_TIMEOUT, DEFAULT_SENSOR_STALE_TIMEOUT_S)):
                 selector.NumberSelector(selector.NumberSelectorConfig(
-                    min=30, max=3600, step=10,
+                    min=0, max=86400, step=30,
                     mode=selector.NumberSelectorMode.BOX)),
             vol.Optional(CONF_FOLLOW_CLIMATE_SETPOINT, default=self._cur(
                 CONF_FOLLOW_CLIMATE_SETPOINT, False)): bool,

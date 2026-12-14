@@ -30,6 +30,7 @@
           "zone_name": "Zone name",
           "members": "Member miners",
           "temperature_entity_id": "Temperature sensor or thermostat",
+          "regulation_mode": "Zone regulation mode",
           "zone_max_w": "Circuit / breaker limit (W, 0 = none)",
           "max_room_cutoff_c": "Over-temperature cutoff (°C)",
           "follow_climate_setpoint": "Follow the selected smart thermostat's setpoint",
@@ -74,15 +75,36 @@
         "title": "BridgeOS zone options",
         "data": {
           "sensor_unavailable_policy": "Action when the temperature sensor is lost",
-          "sensor_stale_timeout_s": "Sensor stale timeout (seconds)",
+          "regulation_mode": "Zone regulation mode",
+          "sensor_stale_timeout_s": "Sensor report timeout (seconds)",
           "follow_climate_setpoint": "Follow the selected smart thermostat's setpoint",
           "lead_offset_c": "Lead offset above the thermostat setpoint (°C)",
           "wear_deadband_w": "Power-limit write deadband (W)"
+        },
+        "data_description": {
+          "sensor_stale_timeout_s": "0 = disabled. Rely on sensor availability. Otherwise, count seconds since the last report, even if the temperature stayed the same."
+        }
+      }
+    }
+  },
+  "entity": {
+    "select": {
+      "regulation_mode": {
+        "name": "Zone Regulation Mode",
+        "state": {
+          "throttle_then_curtail": "Throttle Wattage, Curtail on Overshoot",
+          "throttle_only": "Throttle Wattage Only (Hold Min Watts)"
         }
       }
     }
   },
   "selector": {
+    "regulation_mode": {
+      "options": {
+        "throttle_then_curtail": "Throttle Wattage, Curtail on Overshoot",
+        "throttle_only": "Throttle Wattage Only (Hold Min Watts)"
+      }
+    },
     "auth_tier": {
       "options": {
         "admin": "Admin (full control)",
