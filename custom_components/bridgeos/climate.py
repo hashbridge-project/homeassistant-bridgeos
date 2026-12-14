@@ -20,7 +20,7 @@ from .const import (
     PRESET_MANUAL_BUDGET,
     ZONE_PRESETS,
 )
-from .entity import BridgeOSZoneEntity
+from .entity import BridgeOSZoneEntity, restored_float
 from .temperature import to_celsius
 from .zone import HVAC_HEAT, HVAC_OFF
 
@@ -64,8 +64,8 @@ class ZoneThermostat(BridgeOSZoneEntity, ClimateEntity, RestoreEntity):
             self.controller.preset = preset
         # The number's native value takes precedence over rounded display
         # temperatures, regardless of which platform finishes loading first.
-        temp = last.attributes.get(ATTR_TEMPERATURE)
-        if not self.controller.target_restored and isinstance(temp, (int, float)):
+        temp = restored_float(last.attributes.get(ATTR_TEMPERATURE))
+        if not self.controller.target_restored and temp is not None:
             target = to_celsius(temp, self.hass.config.units.temperature_unit)
             if self._attr_min_temp <= target <= self._attr_max_temp:
                 self.controller.target_temp_c = target

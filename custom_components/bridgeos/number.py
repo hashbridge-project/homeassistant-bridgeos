@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import math
-
 from homeassistant.components.number import (
     NumberDeviceClass,
     NumberEntity,
@@ -18,7 +16,7 @@ from .const import (
     ENTRY_TYPE_ZONE,
     POWER_LIMIT_STEP_W,
 )
-from .entity import BridgeOSMinerEntity, BridgeOSZoneEntity
+from .entity import BridgeOSMinerEntity, BridgeOSZoneEntity, restored_float
 
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities):
@@ -68,6 +66,15 @@ class PowerLimitNumber(BridgeOSMinerEntity, NumberEntity):
         await self.coordinator.async_set_power_limit(value)
 
 
+async def _async_restored_value(entity: RestoreNumber) -> float | None:
+    """Validate the stored value against this entity's native range."""
+    last = await entity.async_get_last_number_data()
+    value = restored_float(last.native_value) if last is not None else None
+    if value is not None and entity.native_min_value <= value <= entity.native_max_value:
+        return value
+    return None
+
+
 class ZonePowerBudget(BridgeOSZoneEntity, RestoreNumber):
     _attr_name = "Zone Power Budget"
     _attr_device_class = NumberDeviceClass.POWER
@@ -88,11 +95,8 @@ class ZonePowerBudget(BridgeOSZoneEntity, RestoreNumber):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        last = await self.async_get_last_number_data()
-        if last is not None and last.native_value is not None:
-            value = last.native_value
-            if math.isfinite(value) and value >= 0:
-                self.controller.budget_w = value
+        if (value := await _async_restored_value(self)) is not None:
+            self.controller.budget_w = value
 
     @property
     def native_max_value(self):
@@ -128,11 +132,9 @@ class ZoneTargetTemp(BridgeOSZoneEntity, RestoreNumber):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        last = await self.async_get_last_number_data()
-        if last is not None and last.native_value is not None:
-            if self.native_min_value <= last.native_value <= self.native_max_value:
-                self.controller.target_temp_c = last.native_value
-                self.controller.target_restored = True
+        if (value := await _async_restored_value(self)) is not None:
+            self.controller.target_temp_c = value
+            self.controller.target_restored = True
 
     @property
     def native_value(self):
@@ -157,10 +159,8 @@ class ZoneMaxCutoff(BridgeOSZoneEntity, RestoreNumber):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        last = await self.async_get_last_number_data()
-        if last is not None and last.native_value is not None:
-            if self.native_min_value <= last.native_value <= self.native_max_value:
-                self.controller.max_room_cutoff_c = last.native_value
+        if (value := await _async_restored_value(self)) is not None:
+            self.controller.max_room_cutoff_c = value
 
     @property
     def native_value(self):

@@ -234,6 +234,51 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
         await self.drain()
         self.assertEqual(self.levels, ["off", "none", "off", "none"])
 
+    async def test_restore_rejects_invalid_zone_values(self):
+        stored = {}
+        self.hass.data[DATA_RESTORE_STATE] = SimpleNamespace(last_states=stored)
+
+        async def restore(budget, target, cutoff, thermostat):
+            controller = zone.ZoneController(self.hass, self.entry)
+            runtime = SimpleNamespace(controller=controller)
+            for cls, value in ((number.ZonePowerBudget, budget),
+                               (number.ZoneTargetTemp, target),
+                               (number.ZoneMaxCutoff, cutoff),
+                               (climate.ZoneThermostat, thermostat)):
+                entity = cls(runtime, "zone", "Room")
+                entity.hass = self.hass
+                entity.entity_id = "test." + entity._key
+                if cls is climate.ZoneThermostat:
+                    state = State(entity.entity_id, "heat", {"temperature": value})
+                    extra = None
+                else:
+                    state = State(entity.entity_id, "unknown")
+                    extra = NumberExtraStoredData(None, None, None, None, value)
+                stored[entity.entity_id] = StoredState(state, extra, NOW)
+                await entity.async_added_to_hass()
+            return controller
+
+        for bad in ("unknown", "unavailable", "abc", True, False, float("nan"),
+                    float("inf"), "-inf", None, -1, 3763, 10**400):
+            with self.subTest(value=bad):
+                controller = await restore(bad, bad, bad, bad)
+                self.assertIsNone(controller.budget_w)
+                self.assertEqual(controller.target_temp_c, 21.0)
+                self.assertFalse(controller.target_restored)
+                self.assertEqual(controller.max_room_cutoff_c, 30.0)
+
+        # An intentional zero budget is valid. A bad native target still
+        # allows the thermostat's display value to supply the setpoint.
+        controller = await restore("0", "unknown", "37", "35")
+        self.assertEqual(controller.budget_w, 0.0)
+        self.assertEqual(controller.target_temp_c, 35.0)
+        self.assertEqual(controller.max_room_cutoff_c, 37.0)
+        controller = await restore(0, "23.5", "30", "21")
+        self.assertEqual(controller.budget_w, 0.0)
+        self.assertEqual(controller.target_temp_c, 23.5)
+        self.assertTrue(controller.target_restored)
+        self.assertEqual(self.tasks, [])
+
     async def test_restore_before_first_control(self):
         stored = {}
         self.hass.data[DATA_RESTORE_STATE] = SimpleNamespace(last_states=stored)
