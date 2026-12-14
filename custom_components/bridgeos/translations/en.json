@@ -119,5 +119,79 @@
         "hold_last_output": "Hold the last output and flag a fault"
       }
     }
+  },
+  "services": {
+    "set_schedules": {
+      "name": "Set schedules",
+      "description": "Replace a miner's entire /v1/schedules document. The document is validated by the miner before it is committed.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Config entry",
+          "description": "The BridgeOS miner config entry to target (alternative to device or entity)."
+        },
+        "schedules": {
+          "name": "Schedules document",
+          "description": "The full schedule document: enabled, tz, fallback_on_unsynced_clock, safe_cap_w, resume_bypass_delay and rules."
+        }
+      }
+    },
+    "upsert_schedule_rule": {
+      "name": "Add or update a schedule rule",
+      "description": "Insert or replace one rule in a miner's schedule by its id, optionally changing top-level document settings. Validated before it is committed.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Config entry",
+          "description": "The BridgeOS miner config entry to target (alternative to device or entity)."
+        },
+        "rule": {
+          "name": "Rule",
+          "description": "The rule object. Omit id to append a new rule (the next free 1..32 id is assigned); supply id to replace that rule."
+        },
+        "enabled": {
+          "name": "Schedules enabled",
+          "description": "Also set whether schedule evaluation is enabled."
+        },
+        "tz": {
+          "name": "Time zone",
+          "description": "Also set the POSIX TZ string (e.g. CST6CDT,M3.2.0,M11.1.0)."
+        },
+        "fallback_on_unsynced_clock": {
+          "name": "Unsynced-clock fallback",
+          "description": "Behaviour when the clock is not synced: run_base_target, stay_at_safe_cap, or hold_paused."
+        },
+        "safe_cap_w": {
+          "name": "Safe cap (W)",
+          "description": "The watt ceiling used with the stay_at_safe_cap fallback."
+        },
+        "resume_bypass_delay": {
+          "name": "Resume bypasses delay",
+          "description": "Whether a schedule resume bypasses the mining start delay."
+        }
+      }
+    },
+    "delete_schedule_rule": {
+      "name": "Delete a schedule rule",
+      "description": "Remove one rule from a miner's schedule by its id. Validated before it is committed.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Config entry",
+          "description": "The BridgeOS miner config entry to target (alternative to device or entity)."
+        },
+        "rule_id": {
+          "name": "Rule id",
+          "description": "The id of the rule to remove."
+        }
+      }
+    },
+    "skip_schedule": {
+      "name": "Skip the active schedule window",
+      "description": "Skip the currently active schedule window on the miner. Rejected if no window is active.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Config entry",
+          "description": "The BridgeOS miner config entry to target (alternative to device or entity)."
+        }
+      }
+    }
   }
 }

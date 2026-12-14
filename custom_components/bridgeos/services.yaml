@@ -1,0 +1,107 @@
+set_schedules:
+  target:
+    entity:
+      integration: bridgeos
+    device:
+      integration: bridgeos
+  fields:
+    config_entry_id:
+      required: false
+      example: 1a2b3c4d5e6f
+      selector:
+        config_entry:
+          integration: bridgeos
+    schedules:
+      required: true
+      example: >
+        {"enabled": true, "tz": "CST6CDT,M3.2.0,M11.1.0",
+         "fallback_on_unsynced_clock": "run_base_target",
+         "rules": [{"id": 1, "enabled": true, "name": "Weekday peak",
+                    "days": 31, "start": "16:00", "end": "21:00",
+                    "action": {"kind": "idle_pause", "level": "off"}}]}
+      selector:
+        object:
+
+upsert_schedule_rule:
+  target:
+    entity:
+      integration: bridgeos
+    device:
+      integration: bridgeos
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: bridgeos
+    rule:
+      required: true
+      example: >
+        {"enabled": true, "name": "Night", "days": 127, "start": "23:00",
+         "end": "06:00", "action": {"kind": "power_cap_w", "watts": 5000}}
+      selector:
+        object:
+    enabled:
+      required: false
+      selector:
+        boolean:
+    tz:
+      required: false
+      example: CST6CDT,M3.2.0,M11.1.0
+      selector:
+        text:
+    fallback_on_unsynced_clock:
+      required: false
+      selector:
+        select:
+          options:
+            - run_base_target
+            - stay_at_safe_cap
+            - hold_paused
+    safe_cap_w:
+      required: false
+      example: 5000
+      selector:
+        number:
+          min: 0
+          max: 100000
+          unit_of_measurement: W
+          mode: box
+    resume_bypass_delay:
+      required: false
+      selector:
+        boolean:
+
+delete_schedule_rule:
+  target:
+    entity:
+      integration: bridgeos
+    device:
+      integration: bridgeos
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: bridgeos
+    rule_id:
+      required: true
+      example: 2
+      selector:
+        number:
+          min: 1
+          max: 32
+          mode: box
+
+skip_schedule:
+  target:
+    entity:
+      integration: bridgeos
+    device:
+      integration: bridgeos
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: bridgeos

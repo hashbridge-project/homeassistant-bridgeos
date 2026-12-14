@@ -66,6 +66,13 @@ def _normalize_members(members: list["MinerInfo"]) -> list["MinerInfo"]:
     """
     out: list["MinerInfo"] = []
     for m in members:
+        if _is_pinned(m):
+            # The firmware's schedule owns this miner's watts: model its true,
+            # fixed draw at floor(schedule_power_w) regardless of the selectable
+            # span, so the cap/over-cap logic sees the real power it will pull.
+            w = float(math.floor(m.schedule_power_w))
+            out.append(replace(m, min_w=w, max_w=w))
+            continue
         norm = normalize_watt_bounds(m.min_w, m.max_w)
         if norm is None:
             out.append(replace(m, healthy=False) if m.healthy else m)
@@ -119,6 +126,20 @@ class MinerInfo:
     max_w: float
     curtailed: bool  # True when the miner is currently parked (curtail: off)
     desired_w: float | None = None
+    # The miner's own firmware schedule is currently pausing it (schedule_off /
+    # idle_pause / unsynced hold_paused). It must not be woken or counted as
+    # available heating capacity, but a hard safety park still applies to it.
+    schedule_paused: bool = False
+    # The miner's own schedule power window owns its live watts (floored). The
+    # allocator models it at a fixed [w, w] draw and NEVER writes PUT /v1/settings
+    # to it, letting the firmware keep the base setting untouched.
+    schedule_power_w: float | None = None
+
+
+def _is_pinned(m: "MinerInfo") -> bool:
+    """Whether a miner's watts are pinned by an active schedule power window."""
+    return (not m.schedule_paused and m.schedule_power_w is not None
+            and m.schedule_power_w > 0)
 
 
 @dataclass(frozen=True)
@@ -286,7 +307,9 @@ class ZoneAllocator:
         self._reconcile(members, now)
         commands: list[MinerCommand] = []
         for m in members:
-            if m.healthy and self._on.get(m.mac, False):
+            if m.healthy and not _is_pinned(m) and self._on.get(m.mac, False):
+                # A schedule-pinned miner's watts are firmware-owned: never
+                # issue a PUT /v1/settings for it, even to hold minimum.
                 commands.append(MinerCommand(mac=m.mac, watts=m.min_w))
         return commands
 
@@ -310,10 +333,15 @@ class ZoneAllocator:
         # it, and its budget share is not held open for a unit that could fire a
         # stale resume. It is NOT emitted as a park command here (we cannot
         # drive a miner we cannot see); it simply stops being managed this tick.
+        # A miner paused by its OWN firmware schedule is treated exactly like an
+        # unavailable unit here: it is cleared from the ON set (so it leaves
+        # active_macs() and the zone cancels any pending staggered wake for it),
+        # excluded from selection/capacity, and never woken. A hard safety park
+        # still reaches it via force_off(), which ignores schedule state.
         for m in members:
-            if not m.healthy:
+            if not m.healthy or m.schedule_paused:
                 self._on[m.mac] = False
-        healthy = [m for m in members if m.healthy]
+        healthy = [m for m in members if m.healthy and not m.schedule_paused]
         by_mac = {m.mac: m for m in healthy}
 
         if not healthy:
@@ -437,19 +465,31 @@ class ZoneAllocator:
         return commands
 
     @staticmethod
-    def _split(demand_w: float, active: list[MinerInfo]) -> dict[str, float]:
+    def _split(demand_w: float, active: list[MinerInfo]) -> dict[str, float | None]:
         if not active:
             return {}
-        sum_min = sum(m.min_w for m in active)
-        sum_max = sum(m.max_w for m in active)
-        sum_span = sum(m.max_w - m.min_w for m in active)
-        out: dict[str, float] = {}
-        if demand_w <= sum_min or sum_span <= 0:
-            for m in active:
+        out: dict[str, float | None] = {}
+        # Schedule-pinned miners draw a firmware-owned fixed wattage: never write
+        # PUT /v1/settings to them (``watts=None``), but subtract their known
+        # draw from the demand that the remaining flexible miners must cover.
+        pinned = [m for m in active if _is_pinned(m)]
+        flex = [m for m in active if not _is_pinned(m)]
+        pinned_w = 0.0
+        for m in pinned:
+            out[m.mac] = None
+            pinned_w += m.min_w  # == max_w == floor(schedule_power_w)
+        if not flex:
+            return out
+        remaining = max(0.0, demand_w - pinned_w)
+        sum_min = sum(m.min_w for m in flex)
+        sum_max = sum(m.max_w for m in flex)
+        sum_span = sum(m.max_w - m.min_w for m in flex)
+        if remaining <= sum_min or sum_span <= 0:
+            for m in flex:
                 out[m.mac] = float(math.floor(m.min_w))
             return out
-        extra = min(demand_w, sum_max) - sum_min
-        for m in active:
+        extra = min(remaining, sum_max) - sum_min
+        for m in flex:
             span = m.max_w - m.min_w
             w = m.min_w + extra * (span / sum_span)
             # Floor to whole watts so N proportional shares can never round UP

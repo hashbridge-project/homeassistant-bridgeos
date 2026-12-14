@@ -23,6 +23,7 @@ from homeassistant.helpers.event import (
 from homeassistant.util import dt as dt_util
 
 from .api_core import snapshot_power_limit_w
+from .schedules import extract_schedule_state
 from .const import (
     CONF_FOLLOW_CLIMATE_SETPOINT,
     CONF_LEAD_OFFSET_C,
@@ -221,27 +222,44 @@ class ZoneController:
             power = snap.get("power") or {}
             supervisor = snap.get("supervisor") or {}
             curtail = snap.get("curtail") or {}
-            healthy = bool(coord.last_update_success) and not supervisor.get("latched")
+            base_healthy = bool(coord.last_update_success) and not supervisor.get("latched")
+            sched = extract_schedule_state(snap)
+            schedule_paused = bool(sched.schedule_paused)
+            schedule_power_w = sched.power_window_w if (
+                sched.power_window_w is not None and sched.power_window_w > 0
+                and not schedule_paused) else None
             # Snap the selectable span to PUT's integer-watt domain at the
             # boundary; an unrepresentable span (fractional, inverted, or
             # non-finite) forces the miner unhealthy so it is never selected.
             norm = normalize_watt_bounds(power.get("selectable_min_w"),
                                          power.get("selectable_max_w"))
-            if norm is None:
+            if schedule_power_w is not None:
+                # The firmware schedule owns this miner's watts: model its real
+                # fixed draw and relax the selectable-range gate (that span only
+                # governs operator PUT writes, which the zone never sends here).
+                w = float(math.floor(schedule_power_w))
+                healthy = base_healthy
+                min_w, max_w = w, w
+            elif norm is None:
                 healthy = False
                 min_w, max_w = 0.0, 0.0
             else:
+                healthy = base_healthy
                 min_w, max_w = float(norm[0]), float(norm[1])
             curtailed = curtail.get("level") == "off"
             infos.append(MinerInfo(
                 mac=coord.stable_id, healthy=bool(healthy),
                 min_w=min_w, max_w=max_w, curtailed=curtailed,
-                desired_w=snapshot_power_limit_w(snap)))
+                desired_w=snapshot_power_limit_w(snap),
+                schedule_paused=schedule_paused,
+                schedule_power_w=schedule_power_w))
             coord_by_mac[coord.stable_id] = coord
         return infos, coord_by_mac
 
     def _sum_max(self, infos: list[MinerInfo]) -> float:
-        return sum(m.max_w for m in infos if m.healthy)
+        # A schedule-paused miner contributes no heating capacity (it is held
+        # off by its own firmware), so it is excluded from the zone ceiling.
+        return sum(m.max_w for m in infos if m.healthy and not m.schedule_paused)
 
     def _effective_cap(self, infos: list[MinerInfo]) -> float:
         """Hard ceiling on total allocated watts.
@@ -416,7 +434,8 @@ class ZoneController:
         if self.preset == PRESET_ECO:
             target -= ECO_SETBACK_C
 
-        affordable = [m for m in infos if m.healthy and m.min_w <= cap]
+        affordable = [m for m in infos
+                      if m.healthy and not m.schedule_paused and m.min_w <= cap]
         if not affordable:
             self.pi.reset()
             return 0.0
@@ -570,12 +589,26 @@ class ZoneController:
         supervisor = data.get("supervisor") or {}
         if supervisor.get("latched"):
             return False
-        power = data.get("power") or {}
-        # A valid selectable range must survive integer-watt normalization:
-        # ceil(min_w) <= floor(max_w), finite, and strictly positive.
-        if normalize_watt_bounds(power.get("selectable_min_w"),
-                                 power.get("selectable_max_w")) is None:
+        # Re-check the live schedule state on BOTH sides of the wake's await: a
+        # schedule pause that began during the stagger must abort the resume
+        # (the firmware would refuse curtail "none" over schedule_off anyway),
+        # and a schedule power window must still fit within the current cap.
+        sched = extract_schedule_state(data)
+        if sched.schedule_paused:
             return False
+        if sched.power_window_w is not None:
+            w = math.floor(sched.power_window_w)
+            if self._last_cap is not None and w > self._last_cap + 1e-9:
+                return False
+            # A schedule-pinned miner's watts are firmware-owned, so its
+            # selectable range is not required to wake it.
+        else:
+            power = data.get("power") or {}
+            # A valid selectable range must survive integer-watt normalization:
+            # ceil(min_w) <= floor(max_w), finite, and strictly positive.
+            if normalize_watt_bounds(power.get("selectable_min_w"),
+                                     power.get("selectable_max_w")) is None:
+                return False
         return self._wake_wanted(mac)
 
     def _wake_wanted(self, mac: str) -> bool:

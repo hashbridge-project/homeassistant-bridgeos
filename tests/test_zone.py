@@ -14,7 +14,8 @@ from homeassistant.core import State
 from homeassistant.helpers.restore_state import DATA_RESTORE_STATE, RestoreEntity, StoredState
 
 from custom_components.bridgeos import async_setup_entry, climate, number, select, zone
-from custom_components.bridgeos.api_core import ApiClient
+from custom_components.bridgeos.api_core import ApiClient, BridgeOSJobError
+from custom_components.bridgeos.schedules import ScheduleError
 from custom_components.bridgeos.const import (
     DOMAIN,
     POLICY_HOLD_LAST,
@@ -358,3 +359,124 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(controller.regulation_mode, REGULATION_THROTTLE_ONLY)
         self.assertEqual(self.levels, ["off"])
         self.assertEqual(self.watts, [])
+
+    # ---- schedule-aware zone behaviour ------------------------------------
+    def _schedules_doc(self, **status):
+        self.coord.data["schedules_doc"] = {
+            "revision": 3, "enabled": True, "tz": "UTC",
+            "fallback_on_unsynced_clock": "run_base_target",
+            "rules": [{"id": 1, "name": "rule", "days": 127,
+                       "start": "00:00", "end": "06:00"}],
+            "status": {"clock": {"state": "synced"}, **status},
+        }
+
+    async def test_schedule_paused_miner_excluded_and_left_alone(self):
+        # The miner's own schedule pauses it (idle_pause) while it still hashes.
+        self.coord.data["curtail"] = {"level": "none"}
+        self._schedules_doc(active_rule=1,
+                            effective_action={"kind": "idle_pause", "level": "off"})
+        await self.tick(0, 19)
+        # No heating capacity, and the zone issues no watt/curtail command: the
+        # firmware owns the pause (the zone must not try to wake it).
+        self.assertEqual(self.zone.demand_w, 0)
+        self.assertEqual(self.watts, [])
+        self.assertEqual(self.levels, [])
+
+    async def test_schedule_off_curtail_source_not_resumed(self):
+        # curtail.source == schedule means a schedule_off hold; never resume it.
+        self.coord.data["curtail"] = {"level": "off", "source": "schedule"}
+        self._schedules_doc(active_rule=1,
+                            effective_action={"kind": "idle_pause", "level": "off"})
+        await self.tick(0, 19)
+        self.assertEqual(self.levels, [])  # no curtail "none" resume
+
+    async def test_schedule_power_window_never_writes_settings(self):
+        # An active power window pins the miner at a firmware-owned wattage.
+        self.coord.data["curtail"] = {"level": "none"}
+        self._schedules_doc(active_rule=1, power_window_w=2000,
+                            effective_action={"kind": "power_cap_w",
+                                              "watts": 2000})
+        await self.tick(0, 19)
+        self.assertEqual(self.zone.demand_w, 2000)  # cap == pinned draw
+        self.assertEqual(self.watts, [])            # zero PUT /v1/settings writes
+        self.assertEqual(self.levels, [])
+
+    async def test_schedule_power_window_over_budget_is_shed(self):
+        self.coord.data["curtail"] = {"level": "none"}
+        self._schedules_doc(active_rule=1, power_window_w=3000,
+                            effective_action={"kind": "power_cap_w",
+                                              "watts": 3000})
+        await self.zone.async_set_budget_w(1500)
+        await self.drain()
+        # A 3,000 W window cannot fit a 1,500 W budget cap: park it immediately.
+        self.assertEqual(self.levels, ["off"])
+        self.assertEqual(self.watts, [])
+
+    async def test_schedule_power_window_still_parks_on_cutoff(self):
+        self.coord.data["curtail"] = {"level": "none"}
+        self._schedules_doc(active_rule=1, power_window_w=2000,
+                            effective_action={"kind": "power_cap_w",
+                                              "watts": 2000})
+        await self.tick(0, 95)  # over the room cutoff
+        self.assertEqual(self.levels, ["off"])  # hard park overrides schedule
+
+    # ---- coordinator schedule read-modify-write ---------------------------
+    def _wire_schedule_api(self, fresh_revs, put):
+        revs = iter(fresh_revs)
+        self.validated = []
+
+        async def fetch():
+            return {"revision": next(revs), "enabled": True, "tz": "UTC",
+                    "rules": [{"id": 1, "name": "a"}], "status": {}}
+
+        async def validate(doc):
+            self.validated.append(doc)
+            return {"valid": True}
+
+        self.coord.api.fetch_schedules = fetch
+        self.coord.api.validate_schedules = validate
+        self.coord.api.put_schedules = put
+
+    async def test_upsert_rule_read_modify_write(self):
+        puts = []
+
+        async def put(doc, *, expected_revision):
+            puts.append((doc, expected_revision))
+            return {}
+
+        self._wire_schedule_api([5], put)
+        await self.coord.async_upsert_schedule_rule({"name": "b", "days": 1},
+                                                    enabled=False)
+        self.assertEqual(len(puts), 1)
+        body, rev = puts[0]
+        self.assertEqual(rev, 5)
+        self.assertEqual(body["enabled"], False)          # top-level override
+        self.assertEqual([r["id"] for r in body["rules"]], [1, 2])  # id assigned
+        self.coord.async_request_refresh.assert_awaited()
+
+    async def test_delete_rule_and_missing(self):
+        puts = []
+
+        async def put(doc, *, expected_revision):
+            puts.append(doc)
+            return {}
+
+        self._wire_schedule_api([5, 5], put)
+        await self.coord.async_delete_schedule_rule(1)
+        self.assertEqual(puts[0]["rules"], [])
+        with self.assertRaises(ScheduleError):
+            await self.coord.async_delete_schedule_rule(99)
+
+    async def test_commit_retries_once_on_revision_conflict(self):
+        attempts = []
+
+        async def put(doc, *, expected_revision):
+            attempts.append(expected_revision)
+            if len(attempts) == 1:
+                raise BridgeOSJobError("conflict", status="rejected",
+                                       reason="revision_conflict")
+            return {}
+
+        self._wire_schedule_api([5, 6], put)
+        await self.coord.async_set_schedules_enabled(True)
+        self.assertEqual(attempts, [5, 6])  # re-read at the new revision

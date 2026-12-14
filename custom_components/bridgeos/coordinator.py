@@ -39,6 +39,7 @@ from .api_core import (
     snapshot_mac,
     snapshot_power_limit_w,
 )
+from .schedules import ScheduleError, delete_rule, schedules_body, upsert_rule
 from .const import (
     AUTH_TIER_ADMIN,
     AUTH_TIER_OPEN_READ,
@@ -118,6 +119,9 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
         # pre-wake write and a poll-refresh flush arriving together cannot fire
         # two concurrent PUT /v1/settings requests.
         self._power_write_lock = asyncio.Lock()
+        # Serialises schedule read-modify-write commits so two service calls
+        # (e.g. an upsert and a delete) never race on the same stored revision.
+        self._schedule_write_lock = asyncio.Lock()
         # Monotonic poll generation, bumped on every delivered snapshot, plus
         # the last committed write within the CURRENT generation. Together they
         # coalesce truly-concurrent pre-wake writes on one snapshot without
@@ -155,6 +159,10 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
             # invalid, so probe a protected endpoint (/v1/latch) whose 401 means
             # the credential really failed -> admin re-login or reauth.
             await self._attach_latch(snapshot)
+            # Schedules are read on BOTH protected tiers (the Schedule Status /
+            # Next Transition sensors are Admin & Viewer); older firmware
+            # without /v1/schedules degrades to None and is tolerated.
+            await self._attach_schedules(snapshot)
         if not self.read_only:
             await self._attach_profiles(snapshot)
         # A fresh snapshot is being delivered: advance the poll generation so a
@@ -210,6 +218,16 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
             profiles = None
         if isinstance(snapshot, dict) and profiles is not None:
             snapshot["profiles_doc"] = profiles
+
+    async def _attach_schedules(self, snapshot: dict) -> None:
+        try:
+            schedules = await self.api.fetch_schedules()
+        except AuthFailed as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except (CannotConnect, BridgeOSApiError):
+            schedules = None
+        if isinstance(snapshot, dict) and schedules is not None:
+            snapshot["schedules_doc"] = schedules
 
     # ---- control writes (all refresh immediately on success) ----------------
     async def async_set_power_limit(self, watts: float) -> None:
@@ -393,6 +411,87 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
             raise BridgeOSApiError("settings revision unavailable")
         await self.api.apply_profile(profile_id, revision)
         await self.async_request_refresh()
+
+    # ---- schedule writes (admin; serialised read-modify-write) --------------
+    async def _fetch_schedules_doc(self) -> dict:
+        doc = await self.api.fetch_schedules()
+        if not isinstance(doc, dict):
+            raise BridgeOSApiError("the miner did not return a schedules document")
+        return doc
+
+    @staticmethod
+    def _schedules_revision(doc: dict) -> Optional[int]:
+        rev = doc.get("revision")
+        return rev if isinstance(rev, int) and not isinstance(rev, bool) else None
+
+    async def _commit_schedules(self, build_doc) -> None:
+        """Fetch fresh, build the body, validate, PUT at the live revision.
+
+        ``build_doc(fresh_doc)`` returns the validate/PUT body. On a
+        ``revision_conflict`` the whole read-modify-write is retried once
+        against the now-current revision; any other refusal propagates.
+        """
+        conflict: Optional[BridgeOSApiError] = None
+        for attempt in range(2):
+            fresh = await self._fetch_schedules_doc()
+            revision = self._schedules_revision(fresh)
+            if revision is None:
+                raise BridgeOSApiError("the schedules document has no revision")
+            document = build_doc(fresh)
+            await self.api.validate_schedules(document)
+            try:
+                await self.api.put_schedules(document, expected_revision=revision)
+            except BridgeOSApiError as err:
+                if getattr(err, "reason", None) == "revision_conflict" and attempt == 0:
+                    conflict = err
+                    continue
+                raise
+            await self.async_request_refresh()
+            return
+        if conflict is not None:
+            raise conflict
+
+    async def async_set_schedules_enabled(self, enabled: bool) -> None:
+        async with self._schedule_write_lock:
+            await self._commit_schedules(
+                lambda fresh: {**schedules_body(fresh), "enabled": bool(enabled)}
+            )
+
+    async def async_set_schedules(self, document: dict) -> None:
+        """Validate then commit a full schedules document (operator-supplied)."""
+        async with self._schedule_write_lock:
+            await self._commit_schedules(lambda _fresh: schedules_body(document))
+
+    async def async_upsert_schedule_rule(self, rule: dict,
+                                         **top_level_overrides) -> None:
+        async with self._schedule_write_lock:
+            def build(fresh: dict) -> dict:
+                body = schedules_body(fresh)
+                new_rules, _assigned = upsert_rule(list(body.get("rules") or []), rule)
+                body["rules"] = new_rules
+                for key, value in top_level_overrides.items():
+                    body[key] = value
+                return body
+
+            await self._commit_schedules(build)
+
+    async def async_delete_schedule_rule(self, rule_id: int) -> None:
+        async with self._schedule_write_lock:
+            def build(fresh: dict) -> dict:
+                body = schedules_body(fresh)
+                new_rules, removed = delete_rule(list(body.get("rules") or []),
+                                                 int(rule_id))
+                if not removed:
+                    raise ScheduleError(f"no schedule rule with id {rule_id}")
+                body["rules"] = new_rules
+                return body
+
+            await self._commit_schedules(build)
+
+    async def async_skip_schedule(self) -> None:
+        async with self._schedule_write_lock:
+            await self.api.skip_schedule()
+            await self.async_request_refresh()
 
     @callback
     def async_shutdown_timers(self) -> None:

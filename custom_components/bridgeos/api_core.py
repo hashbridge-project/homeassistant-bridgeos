@@ -26,6 +26,7 @@ from .const import (
     FIRMWARE_NAME,
     SESSION_COOKIE,
 )
+from .schedules import schedules_body
 from .scram import Challenge, build_verify_body, compute_proof
 
 JOB_POLL_BUDGET_S = 45.0
@@ -62,6 +63,30 @@ class AuthFailed(BridgeOSApiError):
 
 class NotBridgeOSDeviceError(BridgeOSApiError):
     """The device did not identify itself as a BridgeOS miner (fail-closed)."""
+
+
+class BridgeOSJobError(BridgeOSApiError):
+    """A write's async job finished in a failure/refusal terminal state.
+
+    ``status`` is the terminal job status and ``reason`` the firmware's refusal
+    code (e.g. ``revision_conflict``, ``no_active_window``, ``schedule_invalid``)
+    so callers can branch (retry on conflict, surface the code) without parsing
+    the message string.
+    """
+
+    def __init__(self, message: str, *, status: Optional[str] = None,
+                 reason: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+
+
+class ScheduleValidationError(BridgeOSApiError):
+    """``POST /v1/schedules/validate`` reported the document invalid."""
+
+    def __init__(self, message: str, *, findings: Optional[list] = None) -> None:
+        super().__init__(message)
+        self.findings = findings or []
 
 
 # --- Transport ---------------------------------------------------------------
@@ -377,15 +402,49 @@ def job_failed(job: Any) -> bool:
     return False
 
 
+def job_reason(job: Any) -> Optional[str]:
+    """The firmware's refusal/outcome code for a job, if any."""
+    if not isinstance(job, dict):
+        return None
+    reason = job.get("reason")
+    if reason:
+        return str(reason)
+    error = job.get("error")
+    if isinstance(error, dict) and error.get("code"):
+        return str(error["code"])
+    return None
+
+
+def _findings_list(data: Any) -> list:
+    """The ``findings`` array from a validate response, or ``[]``."""
+    if isinstance(data, dict) and isinstance(data.get("findings"), list):
+        return data["findings"]
+    return []
+
+
+def _format_findings(data: Any) -> str:
+    """A compact ``": code: message; ..."`` suffix from validate findings."""
+    parts: list[str] = []
+    for finding in _findings_list(data):
+        if not isinstance(finding, dict):
+            continue
+        code = finding.get("code")
+        message = finding.get("message") or finding.get("detail")
+        path = finding.get("path")
+        bits = [str(b) for b in (code, path, message) if b]
+        if bits:
+            parts.append(": ".join(bits))
+    return (": " + "; ".join(parts)) if parts else ""
+
+
 def _require_job_success(method: str, path: str, job: dict) -> dict:
     """Return ``job`` when it finished successfully, else raise."""
     if job_failed(job):
         status = job.get("status")
-        reason = job.get("reason") or (
-            job.get("error", {}).get("code") if isinstance(job.get("error"), dict)
-            else None)
+        reason = job_reason(job)
         detail = f"{status}" + (f" ({reason})" if reason else "")
-        raise BridgeOSApiError(f"{method} {path}: job {detail}")
+        raise BridgeOSJobError(f"{method} {path}: job {detail}",
+                               status=status, reason=reason)
     return job
 
 
@@ -420,6 +479,7 @@ class ApiClient:
         self._session_cookie: Optional[str] = None
         self._session_cookie_name: str = SESSION_COOKIE
         self._profiles_supported = True
+        self._schedules_supported = True
 
     @property
     def is_admin(self) -> bool:
@@ -573,6 +633,73 @@ class ApiClient:
         if resp.status >= 400:
             return None
         return resp.data
+
+    async def fetch_schedules(self) -> Optional[dict]:
+        """Fetch ``GET /v1/schedules`` on protected tiers; ``None`` if unavailable.
+
+        Mirrors :meth:`fetch_profiles`: an ``AuthFailed`` (invalid Viewer key /
+        expired Admin session that could not be renewed) propagates so the poll
+        can trigger reauth, a 404 marks the endpoint unsupported (older firmware
+        without ``/v1/schedules``), and a transient connection error degrades to
+        ``None`` so the poll still delivers its snapshot.
+        """
+        if self.tier not in (AUTH_TIER_ADMIN, AUTH_TIER_VIEWER):
+            return None
+        if not self._schedules_supported:
+            return None
+        try:
+            resp = await self.request("GET", "/v1/schedules")
+        except CannotConnect:
+            return None
+        if resp.status == 404:
+            self._schedules_supported = False
+            return None
+        if resp.status >= 400:
+            return None
+        return resp.data
+
+    async def validate_schedules(self, document: dict) -> dict:
+        """``POST /v1/schedules/validate`` -- raise if the document is invalid.
+
+        The body carries only the operator-owned keys (never ``revision`` /
+        ``status``). A non-200, or a ``{valid: false}`` result, raises a
+        :class:`ScheduleValidationError` surfacing the finding codes/messages.
+        """
+        body = schedules_body(document)
+        resp = await self.request("POST", "/v1/schedules/validate", body)
+        data = resp.data if isinstance(resp.data, dict) else {}
+        if resp.status >= 400:
+            raise ScheduleValidationError(
+                f"POST /v1/schedules/validate -> HTTP {resp.status}"
+                + _format_findings(data),
+                findings=_findings_list(data),
+            )
+        if not data.get("valid", False):
+            raise ScheduleValidationError(
+                "schedule document is invalid" + _format_findings(data),
+                findings=_findings_list(data),
+            )
+        return data
+
+    async def put_schedules(self, document: dict, *,
+                            expected_revision: int) -> dict:
+        """``PUT /v1/schedules`` with ``expected_revision`` and poll its job.
+
+        A rejected commit (e.g. ``revision_conflict`` or ``schedule_invalid``)
+        raises a :class:`BridgeOSJobError` carrying the refusal ``reason`` so the
+        coordinator can retry on a stale revision.
+        """
+        body = schedules_body(document)
+        body["expected_revision"] = int(expected_revision)
+        return await self.submit_and_await("PUT", "/v1/schedules", body)
+
+    async def skip_schedule(self) -> dict:
+        """``POST /v1/schedules:skip`` and poll its job.
+
+        A refusal (``no_active_window`` when no window is active) raises a
+        :class:`BridgeOSJobError` carrying the reason.
+        """
+        return await self.submit_and_await("POST", "/v1/schedules:skip", {})
 
     async def get_latch(self) -> dict:
         return await self.get("/v1/latch")

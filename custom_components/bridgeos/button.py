@@ -16,7 +16,11 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities):
     runtime = hass.data[DOMAIN][entry.entry_id]
     if runtime.read_only:
         return
-    async_add_entities([ClearLatchButton(runtime), RebootButton(runtime)])
+    entities = [ClearLatchButton(runtime), RebootButton(runtime)]
+    # Only offer the skip button where the firmware exposes /v1/schedules.
+    if isinstance((runtime.coordinator.data or {}).get("schedules_doc"), dict):
+        entities.append(SkipScheduleButton(runtime))
+    async_add_entities(entities)
 
 
 class ClearLatchButton(BridgeOSMinerEntity, ButtonEntity):
@@ -41,3 +45,16 @@ class RebootButton(BridgeOSMinerEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         await self.coordinator.async_reboot()
+
+
+class SkipScheduleButton(BridgeOSMinerEntity, ButtonEntity):
+    """Skip the currently active schedule window (``POST /v1/schedules:skip``)."""
+
+    _attr_name = "Skip Schedule Window"
+    _attr_icon = "mdi:calendar-remove"
+
+    def __init__(self, runtime) -> None:
+        super().__init__(runtime, "skip_schedule")
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_skip_schedule()
