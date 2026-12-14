@@ -195,6 +195,36 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
         self.zone.budget_w = 0
         self.assertEqual(budget.extra_restore_state_data.native_value, 0)
 
+    async def test_budget_survives_partial_fleet_startup(self):
+        self.zone.member_entry_ids.append("second")
+        runtime = SimpleNamespace(controller=self.zone)
+        budget = number.ZonePowerBudget(runtime, "zone", "Room")
+        budget.hass = self.hass
+        budget.entity_id = "number.room_budget"
+        budget.async_write_ha_state = Mock()
+        saved = NumberExtraStoredData(7524, 0, 10, "W", 5000)
+        state = State(budget.entity_id, "5000")
+        self.hass.data[DATA_RESTORE_STATE] = SimpleNamespace(
+            last_states={budget.entity_id: StoredState(state, saved, NOW)})
+
+        self.assertEqual(budget.native_max_value, 3762)
+        await budget.async_added_to_hass()
+        self.assertEqual(self.zone.budget_w, 5000)
+        await self.tick(0, 19)
+        self.assertEqual(self.zone.demand_w, 3762)
+
+        second = SimpleNamespace(
+            stable_id="second", last_update_success=True,
+            data={"power": self.coord.data["power"], "curtail": {"level": "none"}},
+            async_set_power_limit=AsyncMock(),
+        )
+        self.hass.data[DOMAIN]["second"] = SimpleNamespace(coordinator=second)
+        await self.tick(60, 19)
+        self.assertEqual(budget.native_max_value, 7524)
+        self.assertEqual(self.zone.demand_w, 5000)
+        self.assertEqual(self.watts, [2500])
+        second.async_set_power_limit.assert_awaited_once_with(2500)
+
     async def test_overshoot_hysteresis_and_dwell(self):
         self.assertEqual(self.zone.regulation_mode, REGULATION_THROTTLE_THEN_CURTAIL)
         self.coord.data["curtail"]["level"] = "off"
@@ -259,13 +289,18 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
             return controller
 
         for bad in ("unknown", "unavailable", "abc", True, False, float("nan"),
-                    float("inf"), "-inf", None, -1, 3763, 10**400):
+                    float("inf"), "-inf", None, -1, 10**400):
             with self.subTest(value=bad):
                 controller = await restore(bad, bad, bad, bad)
                 self.assertIsNone(controller.budget_w)
                 self.assertEqual(controller.target_temp_c, 21.0)
                 self.assertFalse(controller.target_restored)
                 self.assertEqual(controller.max_room_cutoff_c, 30.0)
+
+        controller = await restore(3763, 81, 91, 81)
+        self.assertEqual(controller.budget_w, 3763)
+        self.assertEqual(controller.target_temp_c, 21.0)
+        self.assertEqual(controller.max_room_cutoff_c, 30.0)
 
         # An intentional zero budget is valid. A bad native target still
         # allows the thermostat's display value to supply the setpoint.

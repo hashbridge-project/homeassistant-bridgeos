@@ -95,7 +95,11 @@ class ZonePowerBudget(BridgeOSZoneEntity, RestoreNumber):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        if (value := await _async_restored_value(self)) is not None:
+        # The slider maximum can reflect only part of the fleet at startup.
+        # Preserve the operator's budget and let _effective_cap limit live use.
+        last = await self.async_get_last_number_data()
+        value = restored_float(last.native_value) if last is not None else None
+        if value is not None and value >= 0.0:
             self.controller.budget_w = value
 
     @property
