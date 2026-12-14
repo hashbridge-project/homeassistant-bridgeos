@@ -15,7 +15,11 @@ from homeassistant.core import State
 from homeassistant.helpers.restore_state import DATA_RESTORE_STATE, RestoreEntity, StoredState
 
 from custom_components.bridgeos import async_setup_entry, climate, number, select, zone
-from custom_components.bridgeos.api_core import ApiClient, BridgeOSJobError
+from custom_components.bridgeos.api_core import (
+    ApiClient,
+    BridgeOSJobError,
+    TransportResponse,
+)
 from custom_components.bridgeos.schedules import ScheduleError
 from custom_components.bridgeos.const import (
     DOMAIN,
@@ -73,7 +77,7 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
         self.zone = zone.ZoneController(self.hass, self.entry)
         self.zone.target_temp_c = 22
 
-    async def submit(self, method, path, payload):
+    async def submit(self, method, path, payload, **_):
         """Record the real coordinator's requests and simulate a fresh snapshot."""
         if (method, path) == ("PUT", "/v1/settings"):
             self.watts.append(payload["power_limit_w"])
@@ -615,7 +619,7 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.watts, [1500])
 
     def _fail_settings_writes(self):
-        async def submit(method, path, payload):
+        async def submit(method, path, payload, **_):
             if path == "/v1/settings":
                 raise BridgeOSJobError("refused", status="rejected")
             return await self.submit(method, path, payload)
@@ -913,7 +917,7 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
 
     def _on_settings_put(self, during, fail=True):
         """Run ``during`` while a PUT is in flight, then fail or land it."""
-        async def submit(method, path, payload):
+        async def submit(method, path, payload, **_):
             if path == "/v1/settings":
                 self.puts.append(payload["power_limit_w"])
                 await during()
@@ -1073,7 +1077,7 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
                 self.setUp()
                 failed = []
 
-                async def fail_curtail(_method, _path, payload):
+                async def fail_curtail(_method, _path, payload, **_):
                     failed.append(payload["level"])
                     return {}  # the miner keeps hashing
 
@@ -1149,7 +1153,7 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
     async def test_operator_edit_ignores_snapshot_older_than_last_write(self):
         # 1,500 W was written but no poll has landed since, so the snapshot
         # still claims 3,762 W. Restoring 3,762 W must really be written.
-        async def submit(_method, _path, payload):
+        async def submit(_method, _path, payload, **_):
             self.watts.append(payload["power_limit_w"])
             return {}
 
@@ -1158,3 +1162,181 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
         self.now = 61
         await self.coord.async_set_power_limit(3762, user_initiated=True)
         self.assertEqual(self.watts, [1500, 3762])
+
+    # ---- RO-4 lock / await race regressions --------------------------------
+    def _expire_session(self, during_login):
+        """Real admin client whose first settings PUT meets an expired session."""
+        async def transport(method, path, *, json_body=None, headers=None):
+            self.assertEqual((method, path), ("PUT", "/v1/settings"))
+            self.puts.append(json_body["power_limit_w"])
+            return TransportResponse(401 if len(self.puts) == 1 else 200, {})
+
+        async def login_admin(**_):
+            await during_login()
+
+        self.puts = []
+        self.coord.api = ApiClient(transport, tier="admin", password="pw")
+        self.coord.api._logged_in = True
+        self.coord.api.login_admin = login_admin
+
+    async def _supersede(self):
+        self.coord.cancel_zone_power_write()
+
+    async def _open_window(self):
+        self._window(2000)
+
+    async def test_revoked_zone_write_is_not_replayed_after_relogin(self):
+        for name in ("async_set_power_limit", "async_apply_limit_now"):
+            for revoke, result in ((self._supersede, None),
+                                   (self._open_window, False)):
+                with self.subTest(name, revoke=revoke.__name__):
+                    self.setUp()
+                    self._expire_session(revoke)
+                    written = await getattr(self.coord, name)(3000)
+                    self.assertEqual(self.puts, [3000])  # the 401 only
+                    if name == "async_apply_limit_now":
+                        self.assertIs(written, result)
+                    self.assertIsNone(self.coord._wear.last_sent_w)
+                    self.assertIsNone(self.coord._wear.pending_w)
+                    self.assertIsNone(self.coord._wear.retry_after)
+                    self.assertFalse(self.coord._wear._in_flight)
+                    self.coord._arm_flush.assert_not_called()
+
+    async def test_valid_write_is_replayed_once_after_relogin(self):
+        async def nothing():
+            pass
+
+        for during_login, user in ((nothing, False), (self._open_window, True)):
+            with self.subTest(user_initiated=user):
+                self.setUp()
+                self._expire_session(during_login)
+                await self.coord.async_set_power_limit(
+                    3000, user_initiated=user)
+                self.assertEqual(self.puts, [3000, 3000])
+                self.assertEqual(self.coord._wear.last_sent_w, 3000)
+
+    async def test_revocation_during_failure_refresh_arms_no_retry(self):
+        for name in ("async_set_power_limit", "async_apply_limit_now"):
+            for revoke in (self._supersede, self._open_window):
+                with self.subTest(name, revoke=revoke.__name__):
+                    self.setUp()
+                    self._fail_settings_writes()
+                    self.coord.async_request_refresh = revoke
+                    self.assertFalse(await getattr(self.coord, name)(3000))
+                    self.assertIsNone(self.coord._wear.pending_w)
+                    self.assertIsNone(self.coord._wear.retry_after)
+                    self.coord._arm_flush.assert_not_called()
+
+    async def test_revocation_during_failure_refresh_keeps_operator_edit(self):
+        async def edit_then_revoke():
+            await self.coord.async_set_power_limit(2500, user_initiated=True)
+            self.coord.cancel_zone_power_write()
+
+        self._fail_settings_writes()
+        self.coord.async_request_refresh = edit_then_revoke
+        await self.coord.async_set_power_limit(3000)
+        self.assertEqual(self.coord._wear.pending_w, 2500)
+        self.assertTrue(self.coord._pending_user_initiated)
+        self.coord.async_request_refresh = AsyncMock()
+        self.coord.api.submit_and_await = self.submit
+        self.now = 15
+        await self.coord._flush_pending(None)
+        self.assertEqual(self.watts, [2500])
+
+    async def test_failed_operator_edit_survives_revocation_during_refresh(self):
+        self._fail_settings_writes()
+        self.coord.async_request_refresh = self._supersede
+        await self.coord.async_set_power_limit(3000, user_initiated=True)
+        self.assertEqual(self.coord._wear.pending_w, 3000)
+        self.coord._arm_flush.assert_called_once_with(15.0)
+
+    async def test_superseded_reduction_never_parks_a_windowed_miner(self):
+        mac = self.coord.stable_id
+
+        def lose_snapshot():
+            self.coord.data = None
+
+        async def behind_lock(refuse):
+            async with self.coord._power_write_lock:
+                await self.zone._dispatch([MinerCommand(mac, watts=1500)],
+                                          {mac: self.coord},
+                                          over_cap={mac: 3762})
+                reduce = asyncio.create_task(self.tasks.pop())
+                await asyncio.sleep(0)
+                self.coord.cancel_zone_power_write()  # the next control tick
+                refuse()
+            await reduce
+
+        async def during_revision_get(refuse):
+            async def supersede():
+                self.coord.cancel_zone_power_write()
+                refuse()
+
+            self._on_revision_get(supersede)
+            await self.zone._dispatch([MinerCommand(mac, watts=1500)],
+                                      {mac: self.coord}, over_cap={mac: 3762})
+            await self.drain()
+
+        for scenario, refuse in (
+                (behind_lock, lambda: self._window(2000)),
+                (behind_lock, lose_snapshot),
+                (during_revision_get, lambda: self._window(2000))):
+            with self.subTest(scenario.__name__):
+                self.setUp()
+                await scenario(refuse)
+                self.assertEqual(self.watts, [])
+                self.assertEqual(self.levels, [])  # superseded: not parked
+
+    async def test_window_refusing_a_current_reduction_still_parks(self):
+        mac = self.coord.stable_id
+        await self.zone._dispatch([MinerCommand(mac, watts=1500)],
+                                  {mac: self.coord}, over_cap={mac: 3762})
+        self._window(2000)
+        await self.drain()
+        self.assertEqual(self.watts, [])
+        self.assertEqual(self.levels, ["off"])
+
+    async def _edit_behind_reduction(self, *edits):
+        """Make ``edits`` while a 1,500 W reduction is being written at t=0."""
+        writes = []
+
+        async def edit():
+            for watts, user in edits:
+                writes.append(asyncio.create_task(
+                    self.coord.async_set_power_limit(
+                        watts, user_initiated=user)))
+                await asyncio.sleep(0)
+
+        self._on_settings_put(edit, fail=False)
+        self.assertTrue(await self.coord.async_apply_limit_now(1500))
+        await asyncio.gather(*writes)
+        self.coord.api.submit_and_await = self.submit
+
+    async def test_write_behind_immediate_reduction_waits_out_wear(self):
+        for watts, user in ((1510, True), (1800, False)):
+            with self.subTest(user_initiated=user):
+                self.setUp()
+                await self._edit_behind_reduction((watts, user))
+                self.assertEqual(self.watts, [1500])
+                self.assertEqual(self.coord._wear.pending_w, watts)
+                self.assertIs(self.coord._pending_user_initiated, user)
+                self.assertFalse(self.coord._wear._in_flight)
+                self.coord._arm_flush.assert_called_with(60)
+                self.now = 59
+                await self.coord._flush_pending(None)
+                self.assertEqual(self.watts, [1500])
+                self.now = 60
+                await self.coord._flush_pending(None)
+                self.assertEqual(self.watts, [1500, watts])
+
+    async def test_newer_edit_behind_immediate_reduction_wins(self):
+        await self._edit_behind_reduction((1510, True), (1700, True))
+        self.assertEqual(self.watts, [1500])
+        self.now = 60
+        await self.coord._flush_pending(None)
+        self.assertEqual(self.watts, [1500, 1700])
+
+    async def test_edit_matching_immediate_reduction_needs_no_write(self):
+        await self._edit_behind_reduction((1500, True))
+        self.assertEqual(self.watts, [1500])
+        self.assertIsNone(self.coord._wear.pending_w)

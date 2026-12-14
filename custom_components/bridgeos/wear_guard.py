@@ -126,6 +126,11 @@ class WearGuard:
             return None
         return self.last_sent_time + self.min_interval_s
 
+    def must_wait(self, now: float) -> bool:
+        """Whether the last confirmed commit is too recent to write again."""
+        return (self.last_sent_time is not None
+                and now + 1e-9 < self.last_sent_time + self.min_interval_s)
+
     def flush(self, now: float) -> WearDecision:
         """Fire a coalesced write if its interval has elapsed and none is in flight."""
         if self.pending_w is None or self._in_flight:

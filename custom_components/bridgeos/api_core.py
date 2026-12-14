@@ -79,6 +79,10 @@ class BridgeOSJobError(BridgeOSApiError):
         self.reason = reason
 
 
+class WriteRevoked(BridgeOSApiError):
+    """A write was called off by its caller before it could be (re)sent."""
+
+
 class ScheduleValidationError(BridgeOSApiError):
     """``POST /v1/schedules/validate`` reported the document invalid."""
 
@@ -574,8 +578,20 @@ class ApiClient:
 
     async def request(self, method: str, path: str,
                       json_body: Optional[dict] = None,
-                      *, retry_auth: bool = True) -> TransportResponse:
-        """One authenticated request with single-flight admin re-login on 401."""
+                      *, retry_auth: bool = True,
+                      before_attempt: Optional[Callable[[], bool]] = None
+                      ) -> TransportResponse:
+        """One authenticated request with single-flight admin re-login on 401.
+
+        ``before_attempt`` is asked right before every send, including the
+        replay after a re-login (which yields, so the caller may have changed
+        its mind meanwhile). If it returns False nothing more is sent and
+        :class:`WriteRevoked` is raised.
+        """
+        def check_attempt() -> None:
+            if before_attempt is not None and not before_attempt():
+                raise WriteRevoked(f"{method} {path}: called off before sending")
+
         if self.is_admin and self._password is not None and not self._logged_in:
             await self.login_admin(after_generation=self._auth_generation)
         # Capture the auth generation BEFORE the request. Two staggered requests
@@ -583,9 +599,11 @@ class ApiClient:
         # ``gen_before``, so only the first re-login runs and the second,
         # seeing the generation advanced, reuses the refreshed session.
         gen_before = self._auth_generation
+        check_attempt()
         resp = await self._raw(method, path, json_body)
         if resp.status == 401 and self.is_admin and retry_auth:
             await self.login_admin(after_generation=gen_before)
+            check_attempt()
             resp = await self._raw(method, path, json_body)
         if resp.status == 401:
             raise AuthFailed("unauthorized")
@@ -758,9 +776,16 @@ class ApiClient:
 
     async def submit_and_await(self, method: str, path: str,
                                body: Optional[dict] = None,
-                               *, budget_s: float = JOB_POLL_BUDGET_S) -> dict:
-        """Submit a write and poll its job to a terminal state."""
-        resp = await self.request(method, path, body)
+                               *, budget_s: float = JOB_POLL_BUDGET_S,
+                               before_attempt: Optional[
+                                   Callable[[], bool]] = None) -> dict:
+        """Submit a write and poll its job to a terminal state.
+
+        ``before_attempt`` guards every send of the write itself (see
+        :meth:`request`), not the polling of a job already admitted.
+        """
+        resp = await self.request(method, path, body,
+                                  before_attempt=before_attempt)
         data = resp.data if isinstance(resp.data, dict) else {}
         if resp.status >= 400 and not job_admitted(data):
             raise BridgeOSApiError(
@@ -803,10 +828,13 @@ class ApiClient:
 
     # ---- high-level writes --------------------------------------------------
     async def set_power_limit(self, expected_revision: int,
-                              power_limit_w: float) -> dict:
+                              power_limit_w: float, *,
+                              before_attempt: Optional[
+                                  Callable[[], bool]] = None) -> dict:
         return await self.submit_and_await(
             "PUT", "/v1/settings",
             build_power_limit_payload(expected_revision, power_limit_w),
+            before_attempt=before_attempt,
         )
 
     async def curtail(self, level: str,

@@ -16,6 +16,7 @@ from custom_components.bridgeos.api_core import (
     BridgeOSJobError,
     ScheduleValidationError,
     TransportResponse,
+    WriteRevoked,
     job_failed,
     job_is_terminal,
 )
@@ -67,6 +68,49 @@ SAMPLE_DOC = {
         "next_transitions": [{"at_unix": 1795030800, "rule": 2, "to": "run"}],
     },
 }
+
+
+class WriteGuardTests(unittest.IsolatedAsyncioTestCase):
+    """``before_attempt`` vets every send of a power-limit write."""
+
+    def _client(self, *statuses, logged_in=True, revoke_on_login=False):
+        self.sent = []
+        self.allowed = True
+        replies = list(statuses)
+
+        async def transport(method, path, *, json_body=None, headers=None):
+            self.sent.append((method, path))
+            return TransportResponse(replies.pop(0), {})
+
+        async def login_admin(**_):
+            if revoke_on_login:
+                self.allowed = False
+
+        client = _admin_client(transport)
+        client._logged_in = logged_in
+        client.login_admin = login_admin
+        return client
+
+    async def _put(self, client):
+        return await client.set_power_limit(
+            1, 3000, before_attempt=lambda: self.allowed)
+
+    async def test_revoked_during_relogin_is_not_replayed(self):
+        client = self._client(401, 200, revoke_on_login=True)
+        with self.assertRaises(WriteRevoked):
+            await self._put(client)
+        self.assertEqual(self.sent, [("PUT", "/v1/settings")])
+
+    async def test_revoked_during_first_login_is_never_sent(self):
+        client = self._client(200, logged_in=False, revoke_on_login=True)
+        with self.assertRaises(WriteRevoked):
+            await self._put(client)
+        self.assertEqual(self.sent, [])
+
+    async def test_still_valid_write_is_replayed_once(self):
+        client = self._client(401, 200)
+        await self._put(client)
+        self.assertEqual(self.sent, [("PUT", "/v1/settings")] * 2)
 
 
 class ApiScheduleTests(unittest.IsolatedAsyncioTestCase):
