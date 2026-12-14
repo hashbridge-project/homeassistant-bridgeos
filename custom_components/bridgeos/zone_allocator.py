@@ -66,6 +66,18 @@ def _normalize_members(members: list["MinerInfo"]) -> list["MinerInfo"]:
     """
     out: list["MinerInfo"] = []
     for m in members:
+        if _is_pinned(m):
+            # The firmware's schedule owns this miner's watts: model its true,
+            # fixed draw at ceil(schedule_power_w) regardless of the selectable
+            # span, so the cap/over-cap logic sees the real power it will pull.
+            # Round UP, never down: a fractional window (e.g. 1500.9 W) must be
+            # accounted at 1501 W so it is correctly rejected under a 1500 W cap
+            # rather than floored to 1500 W and admitted. ``_is_pinned`` has
+            # already guaranteed a finite, strictly positive value, so neither
+            # ``ceil`` nor ``int`` can raise OverflowError/ValueError here.
+            w = float(math.ceil(m.schedule_power_w))
+            out.append(replace(m, min_w=w, max_w=w))
+            continue
         norm = normalize_watt_bounds(m.min_w, m.max_w)
         if norm is None:
             out.append(replace(m, healthy=False) if m.healthy else m)
@@ -119,6 +131,70 @@ class MinerInfo:
     max_w: float
     curtailed: bool  # True when the miner is currently parked (curtail: off)
     desired_w: float | None = None
+    # The miner's own firmware schedule is currently pausing it (schedule_off /
+    # idle_pause / unsynced hold_paused). It must not be woken or counted as
+    # available heating capacity, but a hard safety park still applies to it.
+    schedule_paused: bool = False
+    # The miner's own schedule power window owns its live watts (ceil'd). The
+    # allocator models it at a fixed [w, w] draw and NEVER writes PUT /v1/settings
+    # to it, letting the firmware keep the base setting untouched.
+    schedule_power_w: float | None = None
+    # Whether the miner's coordinator is currently reachable (last poll
+    # succeeded). A reachable miner can still be driven by a hard safety park
+    # (``curtail: off``) even when it is ``healthy=False`` because its
+    # selectable watt bounds are missing/invalid -- a park needs no bounds.
+    reachable: bool = True
+    # The measured live draw in watts, when the snapshot reports one.
+    draw_w: float | None = None
+
+
+def _is_pinned(m: "MinerInfo") -> bool:
+    """Whether a miner's watts are pinned by an active schedule power window.
+
+    A non-finite (``inf``/``nan``) or non-positive ``schedule_power_w`` is never
+    treated as a pin: such a value is cleaned up to a normal, selectable-bounds
+    miner so ``ceil``/``int`` arithmetic downstream can never raise.
+    """
+    return (not m.schedule_paused and m.schedule_power_w is not None
+            and math.isfinite(m.schedule_power_w) and m.schedule_power_w > 0)
+
+
+def _held_draw(m: "MinerInfo") -> float:
+    """The watts a running miner is assumed to pull for cap accounting.
+
+    A schedule-pinned miner draws its fixed (normalized) ``min_w``. A flexible
+    miner held at its last output draws at least ``min_w`` but up to its live
+    ``desired_w`` power limit when that is a finite, positive figure -- so a
+    hold-last miner sitting above its floor is not understated against the cap.
+    """
+    if _is_pinned(m):
+        return m.min_w
+    if (m.desired_w is not None and math.isfinite(m.desired_w)
+            and m.desired_w > 0):
+        return max(m.min_w, float(m.desired_w))
+    return m.min_w
+
+
+def live_over_cap(members: list["MinerInfo"], cap_w: float,
+                  measured: bool = False) -> dict[str, float]:
+    """Live watts per running member when their total breaches ``cap_w``.
+
+    Returns ``{}`` while the running members fit the cap. Each is counted at the
+    power limit in force (see :func:`_held_draw`), or at its measured draw when
+    that limit is unknown. ``measured`` also counts a draw above a known limit;
+    it is off for normal modulation, where a miner jittering a few watts over
+    its limit would otherwise bypass the flash wear guard on every tick.
+    """
+    live: dict[str, float] = {}
+    for m in members:
+        if not (m.healthy and m.reachable) or m.curtailed or m.schedule_paused:
+            continue
+        watts = _held_draw(m)
+        if (m.draw_w is not None and math.isfinite(m.draw_w)
+                and (measured or m.desired_w is None)):
+            watts = max(watts, float(m.draw_w))
+        live[m.mac] = watts
+    return live if sum(live.values()) > cap_w + 1e-9 else {}
 
 
 @dataclass(frozen=True)
@@ -251,6 +327,16 @@ class ZoneAllocator:
             if not self._on.get(mac, False):
                 self._changed_at[mac] = eligible
 
+    def abandon_start(self, mac: str, now: float) -> None:
+        """Forget a start that never fired, so the next tick can reissue it.
+
+        The miner never ran, so there is no rest period to honour.
+        """
+        if mac in self._on:
+            self._on[mac] = False
+            self._changed_at[mac] = (
+                now - max(self.min_on_s, self.min_off_s) - 1.0)
+
     def force_off(self, members: list[MinerInfo], now: float) -> list[MinerCommand]:
         """Park every healthy miner immediately, bypassing dwell and stagger.
 
@@ -258,6 +344,13 @@ class ZoneAllocator:
         reports hashing (``curtail.level != "off"``), a park is (re)issued, so a
         ``curtail("off")`` that failed or was overridden is retried on the next
         tick instead of being assumed to have stuck.
+
+        A hard safety park needs no selectable watt bounds (it is a bare
+        ``curtail: off``), so it is gated on ``reachable`` -- the live poll
+        succeeding -- NOT on ``healthy``. A reachable miner whose selectable
+        bounds are missing/invalid (``healthy=False``), or whose firmware-pinned
+        ``schedule_power_w`` sits outside those bounds, is STILL parked; only a
+        truly unreachable unit (its poll failed) is left alone.
         """
         members = _normalize_members(members)
         for m in members:
@@ -266,7 +359,7 @@ class ZoneAllocator:
         self._accrue(now)
         commands: list[MinerCommand] = []
         for m in members:
-            if not m.healthy:
+            if not m.reachable:
                 continue
             if not m.curtailed:  # live-hashing (or unknown) -> park / retry
                 self._on[m.mac] = False
@@ -276,18 +369,102 @@ class ZoneAllocator:
                 self._on[m.mac] = False
         return commands
 
-    def hold_min(self, members: list[MinerInfo], now: float) -> list[MinerCommand]:
-        """Freeze-protect: hold currently active miners at ``min_w``."""
+    def hold_min(self, members: list[MinerInfo], now: float,
+                 cap_w: float | None = None) -> list[MinerCommand]:
+        """Freeze-protect under a lost sensor: hold flexible miners at ``min_w``.
+
+        The hard ``cap_w`` ceiling is enforced here too: flexible miners are
+        held at ``min_w`` only while the accumulated running floor stays within
+        the cap, and any miner beyond it is shed (``park=True``) rather than
+        left drawing over a lowered breaker/budget ceiling.
+
+        A schedule-pinned miner's watts are firmware-owned and CANNOT be
+        throttled to ``min_w`` (the zone never writes PUT /v1/settings to it),
+        so a running pinned miner is PARKED outright instead of being left
+        drawing an uncontrollable power-window wattage while the room
+        temperature is unknown -- and it certainly cannot be left running above
+        the cap. The same goes for a running miner whose selectable bounds are
+        missing or invalid: there is no ``min_w`` to hold it at.
+
+        "Running" follows the LIVE snapshot, even within the reconcile grace: a
+        miner whose park failed is tracked as off but still draws power.
+        """
         members = _normalize_members(members)
         for m in members:
             self._ensure(m, now)
         self._prune(members)
         self._accrue(now)
         self._reconcile(members, now)
-        commands: list[MinerCommand] = []
         for m in members:
-            if m.healthy and self._on.get(m.mac, False):
+            if m.healthy and m.reachable and not m.curtailed:
+                self._on[m.mac] = True  # manage every drawing miner
+        cap = float("inf") if cap_w is None else max(0.0, cap_w)
+        commands: list[MinerCommand] = []
+        floor = 0.0
+        # Hold the most-rested running flexible miners first (those drawing live
+        # ahead of those merely tracked as on); shed the rest once the running
+        # floor would breach the cap.
+        running_flex = sorted(
+            (m for m in members
+             if m.healthy and not _is_pinned(m) and self._on.get(m.mac, False)),
+            key=lambda m: (m.curtailed, self.runtime_s(m.mac), m.mac))
+        for m in running_flex:
+            if floor + m.min_w <= cap + 1e-9:
+                floor += m.min_w
                 commands.append(MinerCommand(mac=m.mac, watts=m.min_w))
+            else:
+                self._set_state(m.mac, False, now)
+                commands.append(MinerCommand(mac=m.mac, park=True))
+        # A schedule-pinned miner, or one without usable bounds, cannot be
+        # dropped to min_w, so park it while it still live-hashes (retrying
+        # against the LIVE snapshot like force_off), never leaving it
+        # uncontrolled or over the cap. A confirmed parked one simply stops
+        # being tracked.
+        for m in members:
+            if not (_is_pinned(m)
+                    or normalize_watt_bounds(m.min_w, m.max_w) is None):
+                continue
+            if m.reachable and not m.curtailed:
+                self._set_state(m.mac, False, now)
+                commands.append(MinerCommand(mac=m.mac, park=True))
+            elif m.curtailed:
+                self._on[m.mac] = False
+        return commands
+
+    def shed_over_cap(self, members: list[MinerInfo], now: float,
+                      cap_w: float) -> list[MinerCommand]:
+        """Park running miners until the live running floor fits ``cap_w``.
+
+        Used by the hold-last sensor policy, which otherwise leaves healthy
+        miners untouched. If a lowered breaker/budget cap no longer admits the
+        live running floor (or a firmware-pinned power window), the heaviest
+        miners are parked -- bypassing dwell -- until the remaining floor is
+        within the cap. Schedule-pinned (uncontrollable) miners are shed first,
+        then the largest draws. Returns only park commands (hold-last never
+        issues watt writes); an empty list means nothing needed shedding.
+        """
+        members = _normalize_members(members)
+        for m in members:
+            self._ensure(m, now)
+        self._prune(members)
+        self._accrue(now)
+        self._reconcile(members, now)
+        cap = max(0.0, cap_w)
+        running = [m for m in members if m.reachable and not m.curtailed]
+        floor = sum(_held_draw(m) for m in running)
+        if floor <= cap + 1e-9:
+            return []
+        # Shed pinned miners first (their watts cannot be throttled down), then
+        # the largest draws, until the running floor is within the cap.
+        order = sorted(
+            running, key=lambda m: (not _is_pinned(m), -_held_draw(m), m.mac))
+        commands: list[MinerCommand] = []
+        for m in order:
+            if floor <= cap + 1e-9:
+                break
+            self._set_state(m.mac, False, now)
+            commands.append(MinerCommand(mac=m.mac, park=True))
+            floor -= _held_draw(m)
         return commands
 
     def allocate(self, demand_w: float, members: list[MinerInfo], now: float,
@@ -310,10 +487,15 @@ class ZoneAllocator:
         # it, and its budget share is not held open for a unit that could fire a
         # stale resume. It is NOT emitted as a park command here (we cannot
         # drive a miner we cannot see); it simply stops being managed this tick.
+        # A miner paused by its OWN firmware schedule is treated exactly like an
+        # unavailable unit here: it is cleared from the ON set (so it leaves
+        # active_macs() and the zone cancels any pending staggered wake for it),
+        # excluded from selection/capacity, and never woken. A hard safety park
+        # still reaches it via force_off(), which ignores schedule state.
         for m in members:
-            if not m.healthy:
+            if not m.healthy or m.schedule_paused:
                 self._on[m.mac] = False
-        healthy = [m for m in members if m.healthy]
+        healthy = [m for m in members if m.healthy and not m.schedule_paused]
         by_mac = {m.mac: m for m in healthy}
 
         if not healthy:
@@ -437,19 +619,31 @@ class ZoneAllocator:
         return commands
 
     @staticmethod
-    def _split(demand_w: float, active: list[MinerInfo]) -> dict[str, float]:
+    def _split(demand_w: float, active: list[MinerInfo]) -> dict[str, float | None]:
         if not active:
             return {}
-        sum_min = sum(m.min_w for m in active)
-        sum_max = sum(m.max_w for m in active)
-        sum_span = sum(m.max_w - m.min_w for m in active)
-        out: dict[str, float] = {}
-        if demand_w <= sum_min or sum_span <= 0:
-            for m in active:
+        out: dict[str, float | None] = {}
+        # Schedule-pinned miners draw a firmware-owned fixed wattage: never write
+        # PUT /v1/settings to them (``watts=None``), but subtract their known
+        # draw from the demand that the remaining flexible miners must cover.
+        pinned = [m for m in active if _is_pinned(m)]
+        flex = [m for m in active if not _is_pinned(m)]
+        pinned_w = 0.0
+        for m in pinned:
+            out[m.mac] = None
+            pinned_w += m.min_w  # == max_w == ceil(schedule_power_w)
+        if not flex:
+            return out
+        remaining = max(0.0, demand_w - pinned_w)
+        sum_min = sum(m.min_w for m in flex)
+        sum_max = sum(m.max_w for m in flex)
+        sum_span = sum(m.max_w - m.min_w for m in flex)
+        if remaining <= sum_min or sum_span <= 0:
+            for m in flex:
                 out[m.mac] = float(math.floor(m.min_w))
             return out
-        extra = min(demand_w, sum_max) - sum_min
-        for m in active:
+        extra = min(remaining, sum_max) - sum_min
+        for m in flex:
             span = m.max_w - m.min_w
             w = m.min_w + extra * (span / sum_span)
             # Floor to whole watts so N proportional shares can never round UP

@@ -26,21 +26,20 @@ from .const import (
     FIRMWARE_NAME,
     SESSION_COOKIE,
 )
+from .schedules import schedules_body
 from .scram import Challenge, build_verify_body, compute_proof
 
 JOB_POLL_BUDGET_S = 45.0
 _RUNNING_STATES = ("accepted", "running", "pending")
-# Terminal job statuses that the firmware treats as success.
+# Terminal job statuses that the firmware treats as success. Any other terminal
+# status, known refusal or not, is a failure (see ``job_failed``).
 _JOB_SUCCESS_STATES = frozenset({
     "applied", "already_applied", "updated", "deleted", "unchanged",
     "completed", "done", "statically_valid", "desired_saved", "saved",
     "rebooting", "reset", "read",
 })
-# Terminal (or final) job statuses that are failures/refusals.
-_JOB_FAILURE_STATES = frozenset({
-    "rejected", "refused", "unavailable", "failed", "busy", "conflict",
-    "indeterminate", "not_durable", "timeout", "error", "outcome_unknown",
-})
+# A pollable job path: exactly /v1/jobs/<instance>/<request_id>.
+_JOB_PATH_RE = re.compile(r"/v1/jobs/[^/?#\\\s]+/[^/?#\\\s]+")
 # Over HTTPS the firmware names the cookie ``__Secure-bridgeos_session``; over
 # plain HTTP it is ``bridgeos_session``. Capture whichever name was issued.
 _COOKIE_RE = re.compile(
@@ -62,6 +61,34 @@ class AuthFailed(BridgeOSApiError):
 
 class NotBridgeOSDeviceError(BridgeOSApiError):
     """The device did not identify itself as a BridgeOS miner (fail-closed)."""
+
+
+class BridgeOSJobError(BridgeOSApiError):
+    """A write's async job finished in a failure/refusal terminal state.
+
+    ``status`` is the terminal job status and ``reason`` the firmware's refusal
+    code (e.g. ``revision_conflict``, ``no_active_window``, ``schedule_invalid``)
+    so callers can branch (retry on conflict, surface the code) without parsing
+    the message string.
+    """
+
+    def __init__(self, message: str, *, status: Optional[str] = None,
+                 reason: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+
+
+class WriteRevoked(BridgeOSApiError):
+    """A write was called off by its caller before it could be (re)sent."""
+
+
+class ScheduleValidationError(BridgeOSApiError):
+    """``POST /v1/schedules/validate`` reported the document invalid."""
+
+    def __init__(self, message: str, *, findings: Optional[list] = None) -> None:
+        super().__init__(message)
+        self.findings = findings or []
 
 
 # --- Transport ---------------------------------------------------------------
@@ -342,12 +369,35 @@ def redact_pool_url(url: Any) -> Any:
 
 
 # --- Job polling helpers -----------------------------------------------------
+def _is_job_id(value: Any) -> bool:
+    return isinstance(value, (str, int)) and not isinstance(value, bool) \
+        and bool(value)
+
+
+def job_poll_path(data: Any) -> Optional[str]:
+    """The ``/v1/jobs/...`` path a write response can be polled at, if any.
+
+    Built from ``instance`` + ``request_id``/``job_id``, else taken from a
+    ``job_url``/``job`` path. Only a same-device jobs path is honoured: never an
+    absolute URL, and never one that could resolve outside ``/v1/jobs/``.
+    """
+    if not isinstance(data, dict):
+        return None
+    instance = data.get("instance")
+    request_id = data.get("request_id") or data.get("job_id")
+    if _is_job_id(instance) and _is_job_id(request_id):
+        return f"/v1/jobs/{quote(str(instance))}/{quote(str(request_id))}"
+    for key in ("job_url", "job"):
+        path = data.get(key)
+        if (isinstance(path, str) and _JOB_PATH_RE.fullmatch(path)
+                and not {".", ".."} & set(path.split("/"))):
+            return path
+    return None
+
+
 def job_admitted(data: Any) -> bool:
     """Whether a write response describes a queued (pollable) job."""
-    if not isinstance(data, dict):
-        return False
-    req_id = data.get("request_id") or data.get("job_id")
-    if not data.get("instance") or not req_id:
+    if job_poll_path(data) is None:
         return False
     return data.get("status") in _RUNNING_STATES or data.get("terminal") is False
 
@@ -356,36 +406,84 @@ def job_is_terminal(job: Any) -> bool:
     """Whether a polled job document is final."""
     if not isinstance(job, dict):
         return False
+    # An explicit flag wins over the status: ``terminal: false`` is never final,
+    # even with a status this client does not recognise as a running one.
     if job.get("terminal") is True:
         return True
+    if job.get("terminal") is False:
+        return False
     status = job.get("status")
     return status is not None and status not in _RUNNING_STATES
 
 
-def job_failed(job: Any) -> bool:
-    """Whether a terminal job reports a refusal/failure rather than success."""
-    if not isinstance(job, dict):
-        return True
-    status = job.get("status")
-    if status in _JOB_FAILURE_STATES:
-        return True
-    if status in _JOB_SUCCESS_STATES:
+def _claims_pending_job(data: Any) -> bool:
+    """Whether a body advertises a still-running job (without a pollable handle).
+
+    A response that reports a non-terminal/running status, or ``terminal:
+    false``, is claiming the write is still in flight. Combined with a missing
+    ``instance``/``request_id`` (so :func:`job_admitted` is False) it is a
+    malformed async acknowledgement that cannot be polled.
+    """
+    if not isinstance(data, dict):
         return False
-    # An unknown terminal status: trust an explicit error/skip, else accept.
-    if isinstance(job.get("error"), dict):
+    return data.get("terminal") is False or data.get("status") in _RUNNING_STATES
+
+
+def job_failed(job: Any) -> bool:
+    """Whether a job did NOT finish in a known success state (fail closed).
+
+    Success needs a status in ``_JOB_SUCCESS_STATES``: a refusal, a missing or
+    unrecognised status, or a job still flagged ``terminal: false`` all count as
+    a failure, so an unconfirmed write is never reported as committed.
+    """
+    if not isinstance(job, dict) or job.get("terminal") is False:
         return True
-    return False
+    return job.get("status") not in _JOB_SUCCESS_STATES
+
+
+def job_reason(job: Any) -> Optional[str]:
+    """The firmware's refusal/outcome code for a job, if any."""
+    if not isinstance(job, dict):
+        return None
+    reason = job.get("reason")
+    if reason:
+        return str(reason)
+    error = job.get("error")
+    if isinstance(error, dict) and error.get("code"):
+        return str(error["code"])
+    return None
+
+
+def _findings_list(data: Any) -> list:
+    """The ``findings`` array from a validate response, or ``[]``."""
+    if isinstance(data, dict) and isinstance(data.get("findings"), list):
+        return data["findings"]
+    return []
+
+
+def _format_findings(data: Any) -> str:
+    """A compact ``": code: message; ..."`` suffix from validate findings."""
+    parts: list[str] = []
+    for finding in _findings_list(data):
+        if not isinstance(finding, dict):
+            continue
+        code = finding.get("code")
+        message = finding.get("message") or finding.get("detail")
+        path = finding.get("path")
+        bits = [str(b) for b in (code, path, message) if b]
+        if bits:
+            parts.append(": ".join(bits))
+    return (": " + "; ".join(parts)) if parts else ""
 
 
 def _require_job_success(method: str, path: str, job: dict) -> dict:
     """Return ``job`` when it finished successfully, else raise."""
     if job_failed(job):
         status = job.get("status")
-        reason = job.get("reason") or (
-            job.get("error", {}).get("code") if isinstance(job.get("error"), dict)
-            else None)
+        reason = job_reason(job)
         detail = f"{status}" + (f" ({reason})" if reason else "")
-        raise BridgeOSApiError(f"{method} {path}: job {detail}")
+        raise BridgeOSJobError(f"{method} {path}: job {detail}",
+                               status=status, reason=reason)
     return job
 
 
@@ -420,6 +518,7 @@ class ApiClient:
         self._session_cookie: Optional[str] = None
         self._session_cookie_name: str = SESSION_COOKIE
         self._profiles_supported = True
+        self._schedules_supported = True
 
     @property
     def is_admin(self) -> bool:
@@ -479,8 +578,20 @@ class ApiClient:
 
     async def request(self, method: str, path: str,
                       json_body: Optional[dict] = None,
-                      *, retry_auth: bool = True) -> TransportResponse:
-        """One authenticated request with single-flight admin re-login on 401."""
+                      *, retry_auth: bool = True,
+                      before_attempt: Optional[Callable[[], bool]] = None
+                      ) -> TransportResponse:
+        """One authenticated request with single-flight admin re-login on 401.
+
+        ``before_attempt`` is asked right before every send, including the
+        replay after a re-login (which yields, so the caller may have changed
+        its mind meanwhile). If it returns False nothing more is sent and
+        :class:`WriteRevoked` is raised.
+        """
+        def check_attempt() -> None:
+            if before_attempt is not None and not before_attempt():
+                raise WriteRevoked(f"{method} {path}: called off before sending")
+
         if self.is_admin and self._password is not None and not self._logged_in:
             await self.login_admin(after_generation=self._auth_generation)
         # Capture the auth generation BEFORE the request. Two staggered requests
@@ -488,9 +599,11 @@ class ApiClient:
         # ``gen_before``, so only the first re-login runs and the second,
         # seeing the generation advanced, reuses the refreshed session.
         gen_before = self._auth_generation
+        check_attempt()
         resp = await self._raw(method, path, json_body)
         if resp.status == 401 and self.is_admin and retry_auth:
             await self.login_admin(after_generation=gen_before)
+            check_attempt()
             resp = await self._raw(method, path, json_body)
         if resp.status == 401:
             raise AuthFailed("unauthorized")
@@ -574,6 +687,73 @@ class ApiClient:
             return None
         return resp.data
 
+    async def fetch_schedules(self) -> Optional[dict]:
+        """Fetch ``GET /v1/schedules`` on protected tiers; ``None`` if unavailable.
+
+        Mirrors :meth:`fetch_profiles`: an ``AuthFailed`` (invalid Viewer key /
+        expired Admin session that could not be renewed) propagates so the poll
+        can trigger reauth, a 404 marks the endpoint unsupported (older firmware
+        without ``/v1/schedules``), and a transient connection error degrades to
+        ``None`` so the poll still delivers its snapshot.
+        """
+        if self.tier not in (AUTH_TIER_ADMIN, AUTH_TIER_VIEWER):
+            return None
+        if not self._schedules_supported:
+            return None
+        try:
+            resp = await self.request("GET", "/v1/schedules")
+        except CannotConnect:
+            return None
+        if resp.status == 404:
+            self._schedules_supported = False
+            return None
+        if resp.status >= 400:
+            return None
+        return resp.data
+
+    async def validate_schedules(self, document: dict) -> dict:
+        """``POST /v1/schedules/validate`` -- raise if the document is invalid.
+
+        The body carries only the operator-owned keys (never ``revision`` /
+        ``status``). A non-200, or a ``{valid: false}`` result, raises a
+        :class:`ScheduleValidationError` surfacing the finding codes/messages.
+        """
+        body = schedules_body(document)
+        resp = await self.request("POST", "/v1/schedules/validate", body)
+        data = resp.data if isinstance(resp.data, dict) else {}
+        if resp.status >= 400:
+            raise ScheduleValidationError(
+                f"POST /v1/schedules/validate -> HTTP {resp.status}"
+                + _format_findings(data),
+                findings=_findings_list(data),
+            )
+        if not data.get("valid", False):
+            raise ScheduleValidationError(
+                "schedule document is invalid" + _format_findings(data),
+                findings=_findings_list(data),
+            )
+        return data
+
+    async def put_schedules(self, document: dict, *,
+                            expected_revision: int) -> dict:
+        """``PUT /v1/schedules`` with ``expected_revision`` and poll its job.
+
+        A rejected commit (e.g. ``revision_conflict`` or ``schedule_invalid``)
+        raises a :class:`BridgeOSJobError` carrying the refusal ``reason`` so the
+        coordinator can retry on a stale revision.
+        """
+        body = schedules_body(document)
+        body["expected_revision"] = int(expected_revision)
+        return await self.submit_and_await("PUT", "/v1/schedules", body)
+
+    async def skip_schedule(self) -> dict:
+        """``POST /v1/schedules:skip`` and poll its job.
+
+        A refusal (``no_active_window`` when no window is active) raises a
+        :class:`BridgeOSJobError` carrying the reason.
+        """
+        return await self.submit_and_await("POST", "/v1/schedules:skip", {})
+
     async def get_latch(self) -> dict:
         return await self.get("/v1/latch")
 
@@ -596,43 +776,65 @@ class ApiClient:
 
     async def submit_and_await(self, method: str, path: str,
                                body: Optional[dict] = None,
-                               *, budget_s: float = JOB_POLL_BUDGET_S) -> dict:
-        """Submit a write and poll its job to a terminal state."""
-        resp = await self.request(method, path, body)
+                               *, budget_s: float = JOB_POLL_BUDGET_S,
+                               before_attempt: Optional[
+                                   Callable[[], bool]] = None) -> dict:
+        """Submit a write and poll its job to a terminal state.
+
+        ``before_attempt`` guards every send of the write itself (see
+        :meth:`request`), not the polling of a job already admitted.
+        """
+        resp = await self.request(method, path, body,
+                                  before_attempt=before_attempt)
         data = resp.data if isinstance(resp.data, dict) else {}
         if resp.status >= 400 and not job_admitted(data):
             raise BridgeOSApiError(
                 f"{method} {path} -> HTTP {resp.status} "
                 f"{data.get('error', {}).get('code', '')}"
             )
-        if not job_admitted(data):
+        job_path = job_poll_path(data)
+        if resp.status == 202 and data.get("terminal") is True:
+            # Already finished: no polling needed, but only a known success
+            # state counts (a refusal keeps its reason for the caller).
+            return _require_job_success(method, path, data)
+        if not (job_admitted(data)
+                or (resp.status == 202 and job_path is not None)):
+            # Not a pollable job. A synchronous reply (e.g. a 200 ``locate``
+            # that is not a job at all) is returned unchanged. But a
+            # 202/Accepted acknowledgement -- or any body that advertises a
+            # still-running job -- carrying no pollable instance/request_id is
+            # malformed: fail CLOSED instead of returning an unpolled ``{}`` as
+            # if the async write had committed.
+            if resp.status == 202 or _claims_pending_job(data):
+                raise BridgeOSApiError(
+                    f"{method} {path} -> HTTP {resp.status}: async job "
+                    "acknowledgement lacks a pollable instance/request_id"
+                )
             return data
-        instance = data["instance"]
-        request_id = data.get("request_id") or data.get("job_id")
-        job_path = f"/v1/jobs/{quote(str(instance))}/{quote(str(request_id))}"
         deadline = self._clock() + budget_s
         step = 0
-        last_job: dict = data
         while self._clock() < deadline:
             wait = 0.25 if step == 0 else 0.5 if step == 1 else 1.0
             step += 1
             await self._sleep(wait)
             job = (await self.request("GET", job_path)).data
             if isinstance(job, dict):
-                last_job = job
                 if job_is_terminal(job):
                     return _require_job_success(method, path, job)
         raise BridgeOSApiError(
-            f"{method} {path}: job {instance}/{request_id} did not finish "
+            f"{method} {path}: job {job_path} did not finish "
             f"within {budget_s:.0f}s (nothing resent)"
         )
 
     # ---- high-level writes --------------------------------------------------
     async def set_power_limit(self, expected_revision: int,
-                              power_limit_w: float) -> dict:
+                              power_limit_w: float, *,
+                              before_attempt: Optional[
+                                  Callable[[], bool]] = None) -> dict:
         return await self.submit_and_await(
             "PUT", "/v1/settings",
             build_power_limit_payload(expected_revision, power_limit_w),
+            before_attempt=before_attempt,
         )
 
     async def curtail(self, level: str,

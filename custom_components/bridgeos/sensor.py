@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from homeassistant.components.sensor import (
@@ -31,6 +32,7 @@ from .coordinator import BridgeOSMinerRuntime, BridgeOSZoneRuntime
 from .energy import EnergyIntegrator
 from .entity import BridgeOSMinerEntity, BridgeOSZoneEntity, _get
 from .phase import derive_phase
+from .schedules import SCHEDULE_STATUS_OPTIONS, extract_schedule_state
 
 UNIT_THS = "TH/s"
 UNIT_JTH = "J/TH"
@@ -184,6 +186,11 @@ def _add_miner_sensors(entry, runtime: BridgeOSMinerRuntime,
     entities.append(BridgeOSEnergySensor(runtime))
 
     snap = runtime.coordinator.data or {}
+    # Schedule sensors (Admin & Viewer): only where the firmware attached a
+    # /v1/schedules document to the snapshot.
+    if isinstance(snap.get("schedules_doc"), dict):
+        entities.append(ScheduleStatusSensor(runtime))
+        entities.append(NextScheduleTransitionSensor(runtime))
     # Per-fan RPM sensors.
     fans = _get(snap, "cooling", "fans")
     if isinstance(fans, list):
@@ -330,6 +337,69 @@ class BridgeOSEnergySensor(BridgeOSMinerEntity, RestoreSensor):
     @property
     def native_value(self):
         return round(self._integrator.total_kwh, 6)
+
+
+class ScheduleStatusSensor(BridgeOSMinerEntity, SensorEntity):
+    """The miner's live schedule state, with the full document as attributes."""
+
+    _attr_name = "Schedule Status"
+    _attr_icon = "mdi:calendar-clock"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = list(SCHEDULE_STATUS_OPTIONS)
+
+    def __init__(self, runtime) -> None:
+        super().__init__(runtime, "schedule_status")
+
+    @property
+    def native_value(self):
+        return extract_schedule_state(self._snapshot).status
+
+    @property
+    def extra_state_attributes(self):
+        doc = self.snap("schedules_doc")
+        if not isinstance(doc, dict):
+            return None
+        status = doc.get("status") if isinstance(doc.get("status"), dict) else {}
+        clock = status.get("clock") if isinstance(status.get("clock"), dict) else {}
+        state = extract_schedule_state(self._snapshot)
+        return {
+            "revision": doc.get("revision"),
+            "enabled": doc.get("enabled"),
+            "tz": doc.get("tz"),
+            "fallback_on_unsynced_clock": doc.get("fallback_on_unsynced_clock"),
+            "safe_cap_w": doc.get("safe_cap_w"),
+            "resume_bypass_delay": doc.get("resume_bypass_delay"),
+            "active_rule": status.get("active_rule"),
+            "active_rule_name": state.active_rule_name,
+            "effective_action": status.get("effective_action"),
+            "power_window_w": status.get("power_window_w"),
+            "suppressed_by": status.get("suppressed_by"),
+            "skip_until_unix": status.get("skip_until_unix"),
+            "clock_state": clock.get("state"),
+            "next_transitions": status.get("next_transitions"),
+            "rules": doc.get("rules"),
+        }
+
+
+class NextScheduleTransitionSensor(BridgeOSMinerEntity, SensorEntity):
+    """When the schedule next changes state, from ``next_transitions[0]``."""
+
+    _attr_name = "Next Schedule Transition"
+    _attr_icon = "mdi:calendar-arrow-right"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+
+    def __init__(self, runtime) -> None:
+        super().__init__(runtime, "next_schedule_transition")
+
+    @property
+    def native_value(self):
+        unix = extract_schedule_state(self._snapshot).next_transition_unix
+        if unix is None:
+            return None
+        try:
+            return datetime.fromtimestamp(float(unix), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
 
 
 # --- Zone aggregate sensors --------------------------------------------------

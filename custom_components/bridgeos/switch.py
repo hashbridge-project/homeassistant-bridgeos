@@ -15,7 +15,11 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities):
     runtime = hass.data[DOMAIN][entry.entry_id]
     if runtime.read_only:
         return
-    async_add_entities([MiningSwitch(runtime), LocateSwitch(runtime)])
+    entities = [MiningSwitch(runtime), LocateSwitch(runtime)]
+    # Only offer the schedules switch where the firmware exposes /v1/schedules.
+    if isinstance((runtime.coordinator.data or {}).get("schedules_doc"), dict):
+        entities.append(SchedulesSwitch(runtime))
+    async_add_entities(entities)
 
 
 class MiningSwitch(BridgeOSMinerEntity, SwitchEntity):
@@ -56,3 +60,28 @@ class LocateSwitch(BridgeOSMinerEntity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs) -> None:
         await self.coordinator.async_locate(False)
+
+
+class SchedulesSwitch(BridgeOSMinerEntity, SwitchEntity):
+    """Enable or disable the miner's on-board ``/v1/schedules`` evaluation."""
+
+    _attr_name = "Schedules"
+    _attr_device_class = SwitchDeviceClass.SWITCH
+    _attr_icon = "mdi:calendar-clock"
+
+    def __init__(self, runtime) -> None:
+        super().__init__(runtime, "schedules_enabled")
+
+    @property
+    def is_on(self):
+        doc = self.snap("schedules_doc")
+        if not isinstance(doc, dict):
+            return None
+        enabled = doc.get("enabled")
+        return bool(enabled) if isinstance(enabled, bool) else None
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self.coordinator.async_set_schedules_enabled(True)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self.coordinator.async_set_schedules_enabled(False)

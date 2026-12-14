@@ -63,7 +63,10 @@ class PowerLimitNumber(BridgeOSMinerEntity, NumberEntity):
         return float(target) if isinstance(target, (int, float)) else None
 
     async def async_set_native_value(self, value: float) -> None:
-        await self.coordinator.async_set_power_limit(value)
+        # An explicit operator edit to the base power limit: it must go through
+        # even while a schedule power window is active (user_initiated bypasses
+        # the firmware-owns-watts suppression).
+        await self.coordinator.async_set_power_limit(value, user_initiated=True)
 
 
 async def _async_restored_value(entity: RestoreNumber) -> float | None:

@@ -41,6 +41,10 @@ async def async_setup_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> bool
         await hass.config_entries.async_forward_entry_setups(
             entry, list(MINER_PLATFORMS)
         )
+        # Register the domain-level schedule services once a miner exists.
+        from .services import async_setup_services
+
+        async_setup_services(hass)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
     return True
 
@@ -57,6 +61,14 @@ async def async_unload_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> boo
         runtime = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
         if runtime is not None and hasattr(runtime, "async_shutdown"):
             await runtime.async_shutdown()
+        # Remove the schedule services once the last miner entry is gone.
+        from .coordinator import BridgeOSMinerRuntime
+
+        store = hass.data.get(DOMAIN, {})
+        if not any(isinstance(r, BridgeOSMinerRuntime) for r in store.values()):
+            from .services import async_unload_services
+
+            async_unload_services(hass)
     return unloaded
 
 

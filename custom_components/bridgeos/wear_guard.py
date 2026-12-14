@@ -8,7 +8,8 @@ every watt update is routed through this coalescer:
 * Rapid subsequent updates coalesce in memory; only the latest pending target
   is flushed, automatically, once ``min_interval_s`` has elapsed.
 * Updates within ``deadband_w`` of the last committed target are ignored and
-  cancel any pending flush that has converged back inside the deadband.
+  cancel any pending flush that has converged back inside the deadband. An
+  explicit operator edit is never ignored, only spaced out.
 
 This module is pure: it decides *what* to do and *when*, driven by an injected
 ``now`` timestamp (seconds). The coordinator owns the actual timer and the
@@ -72,14 +73,19 @@ class WearGuard:
             return float("inf")
         return now - self.last_sent_time
 
-    def request(self, target_w: float, now: float) -> WearDecision:
+    def request(self, target_w: float, now: float, *,
+                user_initiated: bool = False) -> WearDecision:
         """Register a desired watt target and decide what to do with it.
 
         A ``dispatch`` decision only *intends* a write; the caller must call
         :meth:`note_committed` after the write succeeds (or :meth:`note_failed`
         if it does not) so the committed figure is recorded only on success.
+
+        An operator edit (``user_initiated``) skips the deadband: the exact
+        figure is wanted, and the in-flight write it is close to may yet be
+        revoked or fail. It still honours the minimum interval and backoff.
         """
-        if self._within_deadband(target_w):
+        if not user_initiated and self._within_deadband(target_w):
             # Converged back inside the deadband: nothing to write, and any
             # coalesced flush (or failed-write backoff) is no longer needed.
             self.pending_w = None
@@ -119,6 +125,11 @@ class WearGuard:
         if self.last_sent_time is None:
             return None
         return self.last_sent_time + self.min_interval_s
+
+    def must_wait(self, now: float) -> bool:
+        """Whether the last confirmed commit is too recent to write again."""
+        return (self.last_sent_time is not None
+                and now + 1e-9 < self.last_sent_time + self.min_interval_s)
 
     def flush(self, now: float) -> WearDecision:
         """Fire a coalesced write if its interval has elapsed and none is in flight."""
@@ -160,6 +171,15 @@ class WearGuard:
         if self.pending_w is None:
             self.pending_w = watts
         self.retry_after = now + max(0.0, retry_backoff_s)
+
+    def note_aborted(self) -> None:
+        """A dispatched write was called off before it was sent.
+
+        Nothing was committed and nothing failed: just stop treating it as in
+        flight, so later requests and flushes can dispatch again.
+        """
+        self._in_flight = False
+        self._in_flight_w = None
 
     def note_external_commit(self, watts: float, now: float) -> None:
         """Record a watt commit that happened outside the guard."""

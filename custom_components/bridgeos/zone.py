@@ -23,6 +23,7 @@ from homeassistant.helpers.event import (
 from homeassistant.util import dt as dt_util
 
 from .api_core import snapshot_power_limit_w
+from .schedules import extract_schedule_state
 from .const import (
     CONF_FOLLOW_CLIMATE_SETPOINT,
     CONF_LEAD_OFFSET_C,
@@ -59,6 +60,7 @@ from .zone_allocator import (
     PIThermostat,
     ZoneAllocator,
     evaluate_cutoff,
+    live_over_cap,
     normalize_watt_bounds,
 )
 
@@ -170,6 +172,8 @@ class ZoneController:
         self._safety_epoch += 1
         self._target_active = set()
         self._cancel_all_wakes()
+        for runtime in self._member_runtimes():
+            runtime.coordinator.cancel_zone_power_write()
         for unsub in self._unsub:
             unsub()
         self._unsub.clear()
@@ -221,27 +225,54 @@ class ZoneController:
             power = snap.get("power") or {}
             supervisor = snap.get("supervisor") or {}
             curtail = snap.get("curtail") or {}
-            healthy = bool(coord.last_update_success) and not supervisor.get("latched")
+            # A reachable miner is one whose last poll succeeded: a hard safety
+            # park (bare ``curtail: off``) can still drive it even when its watt
+            # bounds are missing. ``base_healthy`` additionally requires a
+            # non-latched supervisor and governs normal selection/throttling.
+            reachable = bool(coord.last_update_success)
+            base_healthy = reachable and not supervisor.get("latched")
+            sched = extract_schedule_state(snap)
+            schedule_paused = bool(sched.schedule_paused)
+            schedule_power_w = sched.power_window_w if (
+                sched.power_window_w is not None and sched.power_window_w > 0
+                and not schedule_paused) else None
             # Snap the selectable span to PUT's integer-watt domain at the
             # boundary; an unrepresentable span (fractional, inverted, or
             # non-finite) forces the miner unhealthy so it is never selected.
             norm = normalize_watt_bounds(power.get("selectable_min_w"),
                                          power.get("selectable_max_w"))
-            if norm is None:
+            if schedule_power_w is not None:
+                # The firmware schedule owns this miner's watts: model its real
+                # fixed draw and relax the selectable-range gate (that span only
+                # governs operator PUT writes, which the zone never sends here).
+                # Round the pinned draw UP so a fractional window is accounted
+                # against the cap at its true ceiling, never floored under it.
+                w = float(math.ceil(schedule_power_w))
+                healthy = base_healthy
+                min_w, max_w = w, w
+            elif norm is None:
                 healthy = False
                 min_w, max_w = 0.0, 0.0
             else:
+                healthy = base_healthy
                 min_w, max_w = float(norm[0]), float(norm[1])
             curtailed = curtail.get("level") == "off"
+            draw = power.get("watts")
             infos.append(MinerInfo(
                 mac=coord.stable_id, healthy=bool(healthy),
                 min_w=min_w, max_w=max_w, curtailed=curtailed,
-                desired_w=snapshot_power_limit_w(snap)))
+                desired_w=snapshot_power_limit_w(snap),
+                schedule_paused=schedule_paused,
+                schedule_power_w=schedule_power_w,
+                reachable=reachable,
+                draw_w=float(draw) if isinstance(draw, (int, float)) else None))
             coord_by_mac[coord.stable_id] = coord
         return infos, coord_by_mac
 
     def _sum_max(self, infos: list[MinerInfo]) -> float:
-        return sum(m.max_w for m in infos if m.healthy)
+        # A schedule-paused miner contributes no heating capacity (it is held
+        # off by its own firmware), so it is excluded from the zone ceiling.
+        return sum(m.max_w for m in infos if m.healthy and not m.schedule_paused)
 
     def _effective_cap(self, infos: list[MinerInfo]) -> float:
         """Hard ceiling on total allocated watts.
@@ -353,9 +384,11 @@ class ZoneController:
         cap = self._effective_cap(infos)
         # A dropping cap (budget or breaker limit lowered) is a safety event:
         # bump the epoch so any in-flight staggered start re-verifies and aborts
-        # if it would now breach the lower ceiling.
+        # if it would now breach the lower ceiling. Watt targets still queued
+        # from under the old cap are cancelled; this tick issues new ones.
         if self._last_cap is not None and cap < self._last_cap - 1e-9:
             self._safety_epoch += 1
+            self._cancel_zone_writes(coord_by_mac)
         self._last_cap = cap
         commands = self.allocator.allocate(demand, infos, now_mono, cap_w=cap)
         # The miners the allocator now intends to run: the delayed-start
@@ -368,10 +401,15 @@ class ZoneController:
         for mac in [m for m in self._wake_unsubs if m not in self._target_active]:
             self._cancel_wake(mac)
         # Latest desired watts per miner, so a pending stagger applies the
-        # current (possibly lowered) limit when it fires, not a stale one.
+        # current (possibly lowered) limit when it fires, not a stale one. A
+        # command with ``watts is None`` (a schedule-pinned miner the firmware
+        # owns) is excluded, which DROPS any prior entry for that MAC: a pending
+        # stagger then never re-applies a leftover flex target to a miner that
+        # has since entered a firmware-owned power window.
         self._target_watts = {c.mac: c.watts for c in commands
                               if c.watts is not None}
-        await self._dispatch(commands, coord_by_mac)
+        await self._dispatch(commands, coord_by_mac,
+                             over_cap=live_over_cap(infos, cap))
         self._notify()
 
     def _follow_demand_zero(self, view, system_unit) -> bool:
@@ -393,6 +431,7 @@ class ZoneController:
         self._target_active = set()
         self._target_watts = {}
         self._cancel_all_wakes()
+        self._cancel_zone_writes(coord_by_mac)
         # No heat is wanted: unwind the thermostat so resume does not surge.
         self.pi.reset()
         await self._dispatch(self.allocator.force_off(infos, now_mono),
@@ -416,7 +455,8 @@ class ZoneController:
         if self.preset == PRESET_ECO:
             target -= ECO_SETBACK_C
 
-        affordable = [m for m in infos if m.healthy and m.min_w <= cap]
+        affordable = [m for m in infos
+                      if m.healthy and not m.schedule_paused and m.min_w <= cap]
         if not affordable:
             self.pi.reset()
             return 0.0
@@ -451,27 +491,76 @@ class ZoneController:
             await self._hard_park_all(infos, coord_by_mac, now_mono)
         elif self.sensor_policy == POLICY_DROP_TO_MIN:
             # Hold the already-running miners at min; never start a new one
-            # blind, so cancel any in-flight stagger and block fresh wakes.
+            # blind, so cancel any in-flight stagger and block fresh wakes. The
+            # hard cap is enforced inside hold_min: a flexible miner that cannot
+            # sit within the cap, and any running firmware-pinned miner (whose
+            # watts cannot be throttled down), is shed rather than left drawing
+            # over the ceiling. A blind hold always invalidates pending starts,
+            # and a dropping cap is tracked so the epoch advances for it too.
             self.heating = False
             self._hard_park = True
+            cap = self._effective_cap(infos)
             self._safety_epoch += 1
+            self._last_cap = cap
             self._cancel_all_wakes()
+            self._cancel_zone_writes(coord_by_mac)
             self._target_active = set()
-            await self._dispatch(self.allocator.hold_min(infos, now_mono),
-                                 coord_by_mac)
+            await self._dispatch(
+                self.allocator.hold_min(infos, now_mono, cap_w=cap),
+                coord_by_mac,
+                over_cap=live_over_cap(infos, cap, measured=True))
         elif self.sensor_policy == POLICY_HOLD_LAST:
             # Hold last output: a healthy miner keeps running untouched. But a
-            # miner that has newly latched or gone unhealthy is dropped from the
-            # held set and its pending start cancelled -- hold-last never
-            # wakes/resumes a latched or faulted unit. (_do_wake re-checks latch
-            # and health too, so an already-queued start cannot slip through.)
+            # miner that has newly latched, gone unhealthy, or had its OWN
+            # schedule pause it is dropped from the held set and its pending
+            # start cancelled -- hold-last never wakes/resumes such a unit.
+            # (_do_wake re-checks latch, health and schedule too, so an
+            # already-queued start cannot slip through.) Holding also means no
+            # watt target queued before the sensor was lost may flush later,
+            # where it could raise a miner above a cap that has since dropped.
+            self._cancel_zone_writes(coord_by_mac)
             for m in infos:
-                if not m.healthy:
+                if not m.healthy or m.schedule_paused:
                     self._cancel_wake(m.mac)
                     self._target_active.discard(m.mac)
+            # Enforce the hard cap: if a lowered breaker/budget cap no longer
+            # admits the live running floor (or a firmware-pinned window), this
+            # is a safety event -- advance the epoch, cancel every pending wake
+            # (so a dropped budget never wakes an over-cap miner), and shed the
+            # heaviest miners until the remaining floor fits. Hold-last must
+            # never leave a miner drawing over a cap that just dropped beneath
+            # it, nor resume one it cannot afford.
+            cap = self._effective_cap(infos)
+            cap_dropped = (self._last_cap is not None
+                           and cap < self._last_cap - 1e-9)
+            self._last_cap = cap
+            shed = self.allocator.shed_over_cap(infos, now_mono, cap)
+            if shed or cap_dropped:
+                self._safety_epoch += 1
+                self._cancel_all_wakes()
+                self._target_active = set(self.allocator.active_macs())
+            if shed:
+                await self._dispatch(shed, coord_by_mac)
 
     # ---- dispatch -----------------------------------------------------------
-    async def _dispatch(self, commands, coord_by_mac) -> None:
+    @staticmethod
+    def _cancel_zone_writes(coord_by_mac) -> None:
+        """Drop every member's not-yet-sent zone watt write."""
+        for coord in coord_by_mac.values():
+            coord.cancel_zone_power_write()
+
+    async def _dispatch(self, commands, coord_by_mac, *,
+                        over_cap: Optional[dict[str, float]] = None) -> None:
+        """Send this tick's commands to the members.
+
+        ``over_cap`` holds the live watts of each running member when together
+        they breach the hard cap (see ``live_over_cap``). Reductions are then
+        applied immediately instead of waiting out the wear interval.
+
+        Each watt write carries the member's current write epoch, so it is
+        dropped if the zone revokes it before the task gets to send it.
+        """
+        over_cap = over_cap or {}
         for cmd in commands:
             coord = coord_by_mac.get(cmd.mac)
             if coord is None:
@@ -479,15 +568,33 @@ class ZoneController:
             if cmd.park:
                 # A park supersedes any pending staggered start for this miner.
                 self._cancel_wake(cmd.mac)
+                coord.cancel_zone_power_write()
                 self.hass.async_create_task(coord.async_curtail("off"))
                 continue
             if cmd.wake:
                 # The watt limit is applied inside the wake, before uncurtail.
                 self._schedule_wake(coord, cmd.mac, cmd.wake_delay_s, cmd.watts)
+            elif (cmd.watts is not None
+                    and cmd.watts < over_cap.get(cmd.mac, 0.0)):
+                # Supersedes every earlier watt write to this miner.
+                coord.cancel_zone_power_write()
+                self.hass.async_create_task(
+                    self._reduce_now(coord, cmd.watts, coord.zone_write_epoch))
             elif cmd.watts is not None:
                 # Already-active miner: adjust its limit via the wear guard.
                 self.hass.async_create_task(
-                    coord.async_set_power_limit(cmd.watts))
+                    coord.async_set_power_limit(
+                        cmd.watts, zone_epoch=coord.zone_write_epoch))
+
+    @staticmethod
+    async def _reduce_now(coord, watts: float, zone_epoch: int) -> None:
+        """Pull an over-cap miner down now, or park it if that fails.
+
+        A revoked reduction (None) is left to the decision that revoked it.
+        """
+        if await coord.async_apply_limit_now(
+                watts, zone_epoch=zone_epoch) is False:
+            await coord.async_curtail("off")
 
     def _schedule_wake(self, coord, mac: str, delay_s: float,
                        watts: Optional[float]) -> None:
@@ -536,12 +643,37 @@ class ZoneController:
         # unload) makes the pending start stale -- abandon it.
         if self._safety_epoch != sched_epoch:
             return
-        watts = self._target_watts.get(mac, watts)
+        # Re-read the live schedule state at fire time. If the miner entered a
+        # schedule power window during the stagger delay, its watts are now
+        # firmware-owned: NEVER fall back to the stale closure/target watts and
+        # write PUT /v1/settings to it -- skip the limit write entirely and let
+        # the firmware's window stand (_is_miner_healthy already verified the
+        # window fits the current cap). Otherwise apply the CURRENT desired
+        # watts, re-read now, not the value cached when the timer was scheduled.
+        # With no current allocation (the start was queued for a power window
+        # that has since expired) the miner would resume at its saved base
+        # limit, which may exceed the cap: abandon the start, and let the next
+        # tick allocate and pre-write a safe limit.
+        sched = extract_schedule_state(coord.data or {})
+        if sched.power_window_w is not None and sched.power_window_w > 0:
+            target = None
+        else:
+            target = self._target_watts.get(mac)
+            if target is None or (self._last_cap is not None
+                                  and target > self._last_cap + 1e-9):
+                LOGGER.debug("Abandoning start of %s: queued at %s W, now "
+                             "allocated %s W", mac, watts, target)
+                self.allocator.abandon_start(mac, self.hass.loop.time())
+                return
         epoch = self._safety_epoch
-        if watts is not None:
-            ok = await coord.async_apply_limit_now(watts)
+        if target is not None:
+            ok = await coord.async_apply_limit_now(target)
             if not ok:
                 # Could not set the safe target watts: do not energize.
+                if ok is None and self._safety_epoch == epoch:
+                    # Merely called off (a sensor-loss hold). The miner never
+                    # ran, so it owes no rest before the next start.
+                    self.allocator.abandon_start(mac, self.hass.loop.time())
                 return
         # Re-verify after the await with the exact same predicate: a safety
         # event, unload, poll failure, fresh latch, lost selectable range, or a
@@ -570,12 +702,28 @@ class ZoneController:
         supervisor = data.get("supervisor") or {}
         if supervisor.get("latched"):
             return False
-        power = data.get("power") or {}
-        # A valid selectable range must survive integer-watt normalization:
-        # ceil(min_w) <= floor(max_w), finite, and strictly positive.
-        if normalize_watt_bounds(power.get("selectable_min_w"),
-                                 power.get("selectable_max_w")) is None:
+        # Re-check the live schedule state on BOTH sides of the wake's await: a
+        # schedule pause that began during the stagger must abort the resume
+        # (the firmware would refuse curtail "none" over schedule_off anyway),
+        # and a schedule power window must still fit within the current cap.
+        sched = extract_schedule_state(data)
+        if sched.schedule_paused:
             return False
+        if sched.power_window_w is not None:
+            # Round the pinned draw UP so a fractional window is rejected
+            # against the cap at its true ceiling, never floored under it.
+            w = math.ceil(sched.power_window_w)
+            if self._last_cap is not None and w > self._last_cap + 1e-9:
+                return False
+            # A schedule-pinned miner's watts are firmware-owned, so its
+            # selectable range is not required to wake it.
+        else:
+            power = data.get("power") or {}
+            # A valid selectable range must survive integer-watt normalization:
+            # ceil(min_w) <= floor(max_w), finite, and strictly positive.
+            if normalize_watt_bounds(power.get("selectable_min_w"),
+                                     power.get("selectable_max_w")) is None:
+                return False
         return self._wake_wanted(mac)
 
     def _wake_wanted(self, mac: str) -> bool:
