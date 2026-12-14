@@ -17,8 +17,11 @@ from homeassistant.helpers.restore_state import DATA_RESTORE_STATE, RestoreEntit
 from custom_components.bridgeos import async_setup_entry, climate, number, select, zone
 from custom_components.bridgeos.api_core import (
     ApiClient,
+    BridgeOSApiError,
     BridgeOSJobError,
+    CannotConnect,
     TransportResponse,
+    WriteRevoked,
 )
 from custom_components.bridgeos.schedules import ScheduleError
 from custom_components.bridgeos.const import (
@@ -618,9 +621,16 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.coord._wear.pending_w, 3762)
         self.assertEqual(self.watts, [1500])
 
+    @staticmethod
+    def _check_attempt(before_attempt):
+        """Ask right before sending, as the real client does."""
+        if before_attempt is not None and not before_attempt():
+            raise WriteRevoked("called off before sending")
+
     def _fail_settings_writes(self):
-        async def submit(method, path, payload, **_):
+        async def submit(method, path, payload, before_attempt=None):
             if path == "/v1/settings":
+                self._check_attempt(before_attempt)
                 raise BridgeOSJobError("refused", status="rejected")
             return await self.submit(method, path, payload)
 
@@ -917,8 +927,9 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
 
     def _on_settings_put(self, during, fail=True):
         """Run ``during`` while a PUT is in flight, then fail or land it."""
-        async def submit(method, path, payload, **_):
+        async def submit(method, path, payload, before_attempt=None):
             if path == "/v1/settings":
+                self._check_attempt(before_attempt)
                 self.puts.append(payload["power_limit_w"])
                 await during()
                 if fail:
@@ -928,12 +939,15 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
         self.puts = []
         self.coord.api.submit_and_await = submit
 
-    def _on_revision_get(self, during):
+    def _on_revision_get(self, during, error=None, body=None):
+        """Run ``during`` in the revision read, then fail or answer it."""
         del self.coord.data["settings"]["desired_revision"]
 
         async def get(_path):
             await during()
-            return {"desired_revision": 1}
+            if error is not None:
+                raise error
+            return {"desired_revision": 1} if body is None else body
 
         self.coord.api.get = get
 
@@ -1286,6 +1300,97 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
                 await scenario(refuse)
                 self.assertEqual(self.watts, [])
                 self.assertEqual(self.levels, [])  # superseded: not parked
+
+    async def _reduce_with_failure(self, fail, during):
+        """Dispatch an over-cap reduction whose write fails after ``during``."""
+        results = []
+        apply_now = self.coord.async_apply_limit_now
+
+        async def record(*args, **kwargs):
+            results.append(await apply_now(*args, **kwargs))
+            return results[-1]
+
+        self.coord.async_apply_limit_now = record
+        fail(during)
+        mac = self.coord.stable_id
+        await self.zone._dispatch([MinerCommand(mac, watts=1500)],
+                                  {mac: self.coord}, over_cap={mac: 3762})
+        await self.drain()
+        self.assertEqual(self.watts, [])
+        self.assertFalse(self.coord._wear._in_flight)
+        return results
+
+    def _presend_failures(self):
+        def get_unreachable(during):
+            self._on_revision_get(during, error=CannotConnect("down"))
+
+        def get_refused(during):
+            self._on_revision_get(during, error=BridgeOSApiError("HTTP 500"))
+
+        def get_without_revision(during):
+            self._on_revision_get(during, body={"power_limit_w": 3762})
+
+        def login_unreachable(during):
+            async def login_admin(**_):
+                await during()
+                raise CannotConnect("down")
+
+            # No transport: sending the PUT itself would blow up.
+            client = ApiClient(None, tier="admin", password="pw")
+            client.login_admin = login_admin
+
+            async def submit(method, path, payload, **kwargs):
+                if path == "/v1/settings":
+                    return await client.submit_and_await(
+                        method, path, payload, **kwargs)
+                return await self.submit(method, path, payload)
+
+            self.coord.api.submit_and_await = submit
+
+        return (get_unreachable, get_refused, get_without_revision,
+                login_unreachable)
+
+    async def test_superseded_presend_failure_never_parks_a_windowed_miner(self):
+        async def supersede():
+            self.coord.cancel_zone_power_write()
+            self._window(2000)
+
+        for fail in self._presend_failures():
+            with self.subTest(fail.__name__):
+                self.setUp()
+                self.assertEqual(
+                    await self._reduce_with_failure(fail, supersede), [None])
+                self.assertEqual(self.levels, [])  # superseded: not parked
+                self.assertIsNone(self.coord._wear.pending_w)
+                self.assertIsNone(self.coord._wear.retry_after)
+                self.coord._arm_flush.assert_not_called()
+
+    async def test_current_presend_failure_still_parks(self):
+        async def nothing():
+            pass
+
+        for fail in self._presend_failures():
+            with self.subTest(fail.__name__):
+                self.setUp()
+                self.assertEqual(
+                    await self._reduce_with_failure(fail, nothing), [False])
+                self.assertEqual(self.levels, ["off"])
+
+    async def test_failed_put_still_parks_even_when_superseded(self):
+        async def nothing():
+            pass
+
+        async def supersede():
+            self.coord.cancel_zone_power_write()
+            self._window(2000)
+
+        for during in (nothing, supersede):
+            with self.subTest(during.__name__):
+                self.setUp()
+                self.assertEqual(await self._reduce_with_failure(
+                    self._on_settings_put, during), [False])
+                self.assertEqual(self.puts, [1500])
+                self.assertEqual(self.levels, ["off"])
 
     async def test_window_refusing_a_current_reduction_still_parks(self):
         mac = self.coord.stable_id

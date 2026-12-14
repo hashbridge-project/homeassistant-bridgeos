@@ -458,23 +458,36 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
         def may_send() -> bool:
             return user_initiated or not self._zone_write_revoked(zone_epoch)
 
+        put_attempted = False
+
+        def before_attempt() -> bool:
+            nonlocal put_attempted
+            if not may_send():
+                return False
+            put_attempted = True
+            return True
+
         try:
             revision = self._current_revision()
             if revision is None:
                 fresh = await self.api.get("/v1/settings")
+                # That read yielded, so a power window may have opened, or the
+                # zone revoked this write, meanwhile. The client asks again
+                # before each send, as a login yields too.
+                if not may_send():
+                    return self._abort_zone_write(zone_epoch)
                 revision = fresh.get("desired_revision")
             if not isinstance(revision, int):
                 raise BridgeOSApiError("settings revision unavailable")
-            # Last check before sending: that read yielded, so a power window
-            # may have opened, or the zone revoked this write, meanwhile. The
-            # client asks again before each send, as a login yields too.
-            if not may_send():
-                return self._abort_zone_write(zone_epoch)
             await self.api.set_power_limit(revision, watts,
-                                           before_attempt=may_send)
+                                           before_attempt=before_attempt)
         except WriteRevoked:
             return self._abort_zone_write(zone_epoch)
         except (BridgeOSApiError, CannotConnect) as err:
+            if not put_attempted and not may_send():
+                # Revoked before anything was sent (the revision read or a
+                # login failed): the same abort as any other unsent write.
+                return self._abort_zone_write(zone_epoch)
             # The write did not succeed (e.g. refusal or an expected_revision
             # conflict): do NOT record it as committed; refresh the snapshot so
             # the next attempt uses a fresh revision, keep the target pending,
