@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from homeassistant.helpers.device_registry import (
@@ -18,6 +19,17 @@ from .coordinator import (
     BridgeOSMinerRuntime,
     BridgeOSZoneRuntime,
 )
+
+
+def restored_float(value: object) -> float | None:
+    """Read a finite stored number without treating booleans as 0 or 1."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) else None
 
 
 def _get(data: dict, *path: str) -> Any:

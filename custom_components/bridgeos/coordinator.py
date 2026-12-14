@@ -477,13 +477,14 @@ async def async_setup_miner_entry(hass: HomeAssistant,
 
 
 async def async_setup_zone_entry(hass: HomeAssistant,
-                                 entry: "ConfigEntry") -> None:
-    """Build an in-memory heating-zone controller over member miners."""
+                                 entry: "ConfigEntry") -> BridgeOSZoneRuntime:
+    """Register the runtime so platforms can restore controls before startup."""
     from .zone import ZoneController
 
     controller = ZoneController(hass, entry)
-    await controller.async_start()
-    hass.data[DOMAIN][entry.entry_id] = BridgeOSZoneRuntime(
+    runtime = BridgeOSZoneRuntime(
         controller=controller,
         member_entry_ids=list(controller.member_entry_ids),
     )
+    hass.data[DOMAIN][entry.entry_id] = runtime
+    return runtime

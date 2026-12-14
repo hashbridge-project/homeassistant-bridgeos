@@ -7,12 +7,14 @@ from typing import Optional
 from homeassistant.components.select import SelectEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from .api_core import active_profile_id as _active_profile_id_doc
 from .api_core import profiles_list
 from .const import (
     DOMAIN,
     ENTRY_TYPE_ZONE,
+    REGULATION_MODES,
     SENSOR_POLICIES,
 )
 from .entity import BridgeOSMinerEntity, BridgeOSZoneEntity
@@ -32,7 +34,10 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities):
     runtime = hass.data[DOMAIN][entry.entry_id]
     if entry.data.get("entry_type") == ENTRY_TYPE_ZONE:
         zone_name = runtime.controller.entry.title or "BridgeOS Zone"
-        async_add_entities([ZoneSensorPolicy(runtime, entry.entry_id, zone_name)])
+        async_add_entities([
+            ZoneSensorPolicySelect(runtime, entry.entry_id, zone_name),
+            ZoneRegulationModeSelect(runtime, entry.entry_id, zone_name),
+        ])
         return
     if runtime.read_only:
         return
@@ -85,18 +90,50 @@ class PowerProfileSelect(BridgeOSMinerEntity, SelectEntity):
                 return
 
 
-class ZoneSensorPolicy(BridgeOSZoneEntity, SelectEntity):
-    _attr_name = "Zone Sensor Unavailable Policy"
+class ZoneSelect(BridgeOSZoneEntity, SelectEntity, RestoreEntity):
+    """Restore runtime choices unless the operator just edited zone options."""
+
     _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, runtime, entry_id, zone_name, key) -> None:
+        super().__init__(runtime, entry_id, zone_name, key)
+        self._attr_extra_state_attributes = {"configured_option": self.current_option}
+
+    @property
+    def current_option(self):
+        return getattr(self.controller, self._key)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if last is None or last.state not in self._attr_options:
+            return
+        if last.attributes.get("configured_option", self.current_option) == self.current_option:
+            setattr(self.controller, self._key, last.state)
+
+
+class ZoneSensorPolicySelect(ZoneSelect):
+    _attr_name = "Zone Sensor Unavailable Policy"
     _attr_icon = "mdi:shield-alert"
     _attr_options = list(SENSOR_POLICIES)
 
     def __init__(self, runtime, entry_id, zone_name) -> None:
         super().__init__(runtime, entry_id, zone_name, "sensor_policy")
 
-    @property
-    def current_option(self):
-        return self.controller.sensor_policy
+    async def async_select_option(self, option: str) -> None:
+        if option in SENSOR_POLICIES:
+            await self.controller.async_set_sensor_policy(option)
+
+
+class ZoneRegulationModeSelect(ZoneSelect):
+    _attr_name = "Zone Regulation Mode"
+    _attr_translation_key = "regulation_mode"
+    _attr_icon = "mdi:thermostat"
+    _attr_options = list(REGULATION_MODES)
+
+    def __init__(self, runtime, entry_id, zone_name) -> None:
+        super().__init__(runtime, entry_id, zone_name, "regulation_mode")
 
     async def async_select_option(self, option: str) -> None:
-        await self.controller.async_set_sensor_policy(option)
+        if option in REGULATION_MODES:
+            await self.controller.async_set_regulation_mode(option)

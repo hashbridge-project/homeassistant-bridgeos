@@ -75,7 +75,7 @@ def _normalize_members(members: list["MinerInfo"]) -> list["MinerInfo"]:
     return out
 
 
-def evaluate_cutoff(ambient_c: Optional[float], cutoff_c: float,
+def evaluate_cutoff(ambient_c: float | None, cutoff_c: float,
                     currently_tripped: bool,
                     hysteresis_c: float = 1.5) -> bool:
     """Over-temperature cutoff with hysteresis.
@@ -118,6 +118,7 @@ class MinerInfo:
     min_w: float
     max_w: float
     curtailed: bool  # True when the miner is currently parked (curtail: off)
+    desired_w: float | None = None
 
 
 @dataclass(frozen=True)
@@ -133,7 +134,7 @@ class MinerCommand:
 
 @dataclass
 class PIThermostat:
-    """Bounded proportional-integral demand with back-calculation anti-windup."""
+    """Bounded proportional-integral demand with conditional integration."""
 
     kp_w_per_c: float
     ki_w_per_c_s: float
@@ -152,10 +153,11 @@ class PIThermostat:
         proportional = self.kp_w_per_c * err
         tentative = self.integral + self.ki_w_per_c_s * err * dt_s
         unclamped = proportional + tentative
-        out = _clamp(unclamped, 0.0, cap)
-        # Back-calculate the integral so it never winds up past saturation.
-        self.integral = _clamp(out - proportional, 0.0, cap)
-        return out
+        # Freeze integration into saturation, retaining the learned heat load.
+        if not ((err > 0 and unclamped >= cap) or (err < 0 and unclamped <= 0)):
+            self.integral = tentative
+        self.integral = _clamp(self.integral, 0.0, cap)
+        return _clamp(unclamped, 0.0, cap)
 
 
 @dataclass
@@ -242,6 +244,13 @@ class ZoneAllocator:
         return {mac for mac, on in self._on.items() if on}
 
     # ---- allocation ---------------------------------------------------------
+    def clear_off_dwell(self, now: float) -> None:
+        """Allow an explicit demand increase to wake parked miners immediately."""
+        eligible = now - max(self.min_on_s, self.min_off_s) - 1.0
+        for mac in self._changed_at:
+            if not self._on.get(mac, False):
+                self._changed_at[mac] = eligible
+
     def force_off(self, members: list[MinerInfo], now: float) -> list[MinerCommand]:
         """Park every healthy miner immediately, bypassing dwell and stagger.
 

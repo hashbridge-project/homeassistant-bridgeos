@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import logging
 import math
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Optional
 
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.event import (
     async_track_state_change_event,
@@ -22,20 +22,21 @@ from homeassistant.helpers.event import (
 )
 from homeassistant.util import dt as dt_util
 
-from datetime import timedelta
-
+from .api_core import snapshot_power_limit_w
 from .const import (
     CONF_FOLLOW_CLIMATE_SETPOINT,
     CONF_LEAD_OFFSET_C,
     CONF_MAX_ROOM_CUTOFF_C,
     CONF_MIN_OFF_S,
     CONF_MIN_ON_S,
+    CONF_REGULATION_MODE,
     CONF_SENSOR_STALE_TIMEOUT,
     CONF_SENSOR_UNAVAILABLE_POLICY,
     CONF_STAGGER_START_S,
     CONF_TEMPERATURE_ENTITY,
     CONF_ZONE_MAX_W,
     CONF_ZONE_MEMBERS,
+    CURTAIL_OVERSHOOT_C,
     DEFAULT_LEAD_OFFSET_C,
     DEFAULT_MAX_ROOM_CUTOFF_AIR_C,
     DEFAULT_MIN_OFF_S,
@@ -49,6 +50,8 @@ from .const import (
     PRESET_COMFORT,
     PRESET_ECO,
     PRESET_MANUAL_BUDGET,
+    REGULATION_THROTTLE_ONLY,
+    REGULATION_THROTTLE_THEN_CURTAIL,
 )
 from .temperature import StateView, follow_setpoint_c, read_ambient_c
 from .zone_allocator import (
@@ -96,6 +99,8 @@ class ZoneController:
             _opt(entry, CONF_SENSOR_STALE_TIMEOUT, DEFAULT_SENSOR_STALE_TIMEOUT_S))
         self.sensor_policy: str = _opt(
             entry, CONF_SENSOR_UNAVAILABLE_POLICY, POLICY_CURTAIL_OFF)
+        self.regulation_mode: str = _opt(
+            entry, CONF_REGULATION_MODE, REGULATION_THROTTLE_THEN_CURTAIL)
         self.follow_climate_setpoint: bool = bool(
             _opt(entry, CONF_FOLLOW_CLIMATE_SETPOINT, False))
         self.lead_offset_c: float = float(
@@ -110,9 +115,10 @@ class ZoneController:
         self.pi = PIThermostat(kp_w_per_c=1000.0, ki_w_per_c_s=1.0, cap_w=0.0)
 
         # Operator-facing zone state.
-        self.hvac_mode: str = HVAC_OFF
+        self.hvac_mode: str = HVAC_HEAT
         self.preset: str = PRESET_COMFORT
         self.target_temp_c: float = 21.0
+        self.target_restored = False
         self.budget_w: Optional[float] = None  # None = no external cap
 
         # Live computed state (read by entities).
@@ -125,8 +131,6 @@ class ZoneController:
         self._listeners: list = []
         self._unsub = []
         self._last_control_mono: Optional[float] = None
-        self._last_temp_value: Optional[float] = None
-        self._last_temp_change_mono: Optional[float] = None
 
         # Safety coordination for staggered starts. ``_safety_epoch`` is a
         # monotonic counter bumped on every park/cutoff/OFF/cap-shed; a delayed
@@ -231,7 +235,8 @@ class ZoneController:
             curtailed = curtail.get("level") == "off"
             infos.append(MinerInfo(
                 mac=coord.stable_id, healthy=bool(healthy),
-                min_w=min_w, max_w=max_w, curtailed=curtailed))
+                min_w=min_w, max_w=max_w, curtailed=curtailed,
+                desired_w=snapshot_power_limit_w(snap)))
             coord_by_mac[coord.stable_id] = coord
         return infos, coord_by_mac
 
@@ -255,30 +260,27 @@ class ZoneController:
         return float(math.floor(cap)) if math.isfinite(cap) else cap
 
     # ---- temperature reading ------------------------------------------------
-    def _read_temperature(self) -> tuple[Optional[StateView], Optional[float]]:
+    def _read_temperature(self) -> tuple[StateView | None, float | None, datetime | None]:
         if not self.temperature_entity:
-            return None, None
+            return None, None, None
         state = self.hass.states.get(self.temperature_entity)
         if state is None:
-            return None, None
+            return None, None, None
         domain = self.temperature_entity.split(".", 1)[0]
         view = StateView(domain=domain, state=state.state,
                          attributes=dict(state.attributes))
         system_unit = self.hass.config.units.temperature_unit
         ambient = read_ambient_c(view, system_unit=system_unit)
-        return view, ambient
+        reported = (getattr(state, "last_reported", None)
+                    or getattr(state, "last_updated", None))
+        return view, ambient, reported
 
-    def _is_stale(self, ambient: Optional[float], now_mono: float) -> bool:
+    def _is_stale(self, ambient: float | None, reported: datetime | None) -> bool:
         if ambient is None:
             return True
-        if ambient != self._last_temp_value:
-            self._last_temp_value = ambient
-            self._last_temp_change_mono = now_mono
+        if self.sensor_stale_timeout_s <= 0 or reported is None:
             return False
-        if self._last_temp_change_mono is None:
-            self._last_temp_change_mono = now_mono
-            return False
-        return (now_mono - self._last_temp_change_mono) > self.sensor_stale_timeout_s
+        return (dt_util.utcnow() - reported).total_seconds() > self.sensor_stale_timeout_s
 
     # ---- events -------------------------------------------------------------
     @callback
@@ -306,7 +308,7 @@ class ZoneController:
             return
 
         system_unit = self.hass.config.units.temperature_unit
-        view, ambient = self._read_temperature()
+        view, ambient, reported = self._read_temperature()
         self.current_temp_c = ambient
 
         # Off: park everyone, bypass dwell.
@@ -337,7 +339,7 @@ class ZoneController:
             return
 
         # Sensor-loss handling.
-        stale = self._is_stale(ambient, now_mono)
+        stale = self._is_stale(ambient, reported)
         self.sensor_fault = stale
         if stale:
             await self._apply_sensor_policy(infos, coord_by_mac, now_mono)
@@ -398,11 +400,8 @@ class ZoneController:
 
     def _compute_demand(self, view, ambient, infos, dt_s, system_unit) -> float:
         cap = self._effective_cap(infos)
-        budget = self.budget_w if self.budget_w is not None else cap
-        budget = min(budget, cap)
-
         if self.preset == PRESET_MANUAL_BUDGET:
-            return max(0.0, budget)
+            return cap
 
         target = self.target_temp_c
         if (view is not None and view.domain == "climate"
@@ -417,11 +416,34 @@ class ZoneController:
         if self.preset == PRESET_ECO:
             target -= ECO_SETBACK_C
 
+        affordable = [m for m in infos if m.healthy and m.min_w <= cap]
+        if not affordable:
+            self.pi.reset()
+            return 0.0
+        floor = min(m.min_w for m in affordable)
+        running = [m for m in affordable if not m.curtailed]
+        if ambient >= target:
+            # Hold the last stage at minimum. Once parked, stay parked in
+            # the overshoot band until the room cools back to the setpoint.
+            self.pi.integral = floor
+            if self.regulation_mode == REGULATION_THROTTLE_ONLY:
+                return floor
+            if (ambient >= target + CURTAIL_OVERSHOOT_C
+                    or (ambient > target and not running)):
+                return 0.0
+            return floor
+
         self.pi.cap_w = cap
-        self.pi.kp_w_per_c = (cap / 3.0) if cap > 0 else 0.0
+        self.pi.kp_w_per_c = cap / 3.0
         self.pi.ki_w_per_c_s = self.pi.kp_w_per_c / 600.0
+        if self.pi.integral == 0.0:
+            # Start from the live output without counting the proportional
+            # contribution twice. A cold start needs at least one miner.
+            live = sum(m.desired_w or m.min_w for m in running)
+            proportional = self.pi.kp_w_per_c * (target - ambient)
+            self.pi.integral = max(floor, min(live, cap) - proportional)
         q = self.pi.compute(target, ambient, dt_s, cap_w=cap)
-        return max(0.0, min(q, budget))
+        return max(floor, min(q, cap))
 
     async def _apply_sensor_policy(self, infos, coord_by_mac, now_mono) -> None:
         if self.sensor_policy == POLICY_CURTAIL_OFF:
@@ -571,22 +593,46 @@ class ZoneController:
         self._wake_unsubs.clear()
 
     # ---- operator setters (from entities) -----------------------------------
-    async def async_set_hvac_mode(self, mode: str) -> None:
+    def _set_hvac_mode(self, mode: str) -> None:
+        if self.hvac_mode == HVAC_OFF and mode == HVAC_HEAT:
+            self.allocator.clear_off_dwell(self.hass.loop.time())
         self.hvac_mode = mode
         if mode == HVAC_OFF:
             self.pi.reset()
+
+    async def async_set_hvac_mode(self, mode: str) -> None:
+        self._set_hvac_mode(mode)
         await self._async_control()
 
     async def async_set_preset(self, preset: str) -> None:
+        if preset != self.preset:
+            self.allocator.clear_off_dwell(self.hass.loop.time())
         self.preset = preset
         await self._async_control()
 
-    async def async_set_target_temp(self, target_c: float) -> None:
-        self.target_temp_c = float(target_c)
+    async def async_set_target_temp(self, target_c: float, *,
+                                    hvac_mode: str | None = None) -> None:
+        # A combined service call must never dispatch with only half the change.
+        if hvac_mode is not None:
+            self._set_hvac_mode(hvac_mode)
+        target_c = float(target_c)
+        if target_c > self.target_temp_c:
+            self.allocator.clear_off_dwell(self.hass.loop.time())
+        self.target_temp_c = target_c
+        if self.max_room_cutoff_c < target_c + 2.0:
+            self.max_room_cutoff_c = min(90.0, target_c + 2.0)
         await self._async_control()
 
     async def async_set_budget_w(self, budget_w: float) -> None:
+        infos, _ = self._member_infos()
+        previous = self._effective_cap(infos)
         self.budget_w = max(0.0, float(budget_w))
+        if self._effective_cap(infos) > previous:
+            self.allocator.clear_off_dwell(self.hass.loop.time())
+        await self._async_control()
+
+    async def async_set_regulation_mode(self, mode: str) -> None:
+        self.regulation_mode = mode
         await self._async_control()
 
     async def async_set_max_cutoff(self, cutoff_c: float) -> None:
