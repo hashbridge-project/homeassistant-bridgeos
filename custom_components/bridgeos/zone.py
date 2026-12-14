@@ -172,6 +172,8 @@ class ZoneController:
         self._safety_epoch += 1
         self._target_active = set()
         self._cancel_all_wakes()
+        for runtime in self._member_runtimes():
+            runtime.coordinator.cancel_zone_power_write()
         for unsub in self._unsub:
             unsub()
         self._unsub.clear()
@@ -554,6 +556,9 @@ class ZoneController:
         ``over_cap`` holds the live watts of each running member when together
         they breach the hard cap (see ``live_over_cap``). Reductions are then
         applied immediately instead of waiting out the wear interval.
+
+        Each watt write carries the member's current write epoch, so it is
+        dropped if the zone revokes it before the task gets to send it.
         """
         over_cap = over_cap or {}
         for cmd in commands:
@@ -571,17 +576,24 @@ class ZoneController:
                 self._schedule_wake(coord, cmd.mac, cmd.wake_delay_s, cmd.watts)
             elif (cmd.watts is not None
                     and cmd.watts < over_cap.get(cmd.mac, 0.0)):
+                # Supersedes every earlier watt write to this miner.
+                coord.cancel_zone_power_write()
                 self.hass.async_create_task(
-                    self._reduce_now(coord, cmd.watts))
+                    self._reduce_now(coord, cmd.watts, coord.zone_write_epoch))
             elif cmd.watts is not None:
                 # Already-active miner: adjust its limit via the wear guard.
                 self.hass.async_create_task(
-                    coord.async_set_power_limit(cmd.watts))
+                    coord.async_set_power_limit(
+                        cmd.watts, zone_epoch=coord.zone_write_epoch))
 
     @staticmethod
-    async def _reduce_now(coord, watts: float) -> None:
-        """Pull an over-cap miner down now, or park it if that fails."""
-        if not await coord.async_apply_limit_now(watts):
+    async def _reduce_now(coord, watts: float, zone_epoch: int) -> None:
+        """Pull an over-cap miner down now, or park it if that fails.
+
+        A revoked reduction (None) is left to the decision that revoked it.
+        """
+        if await coord.async_apply_limit_now(
+                watts, zone_epoch=zone_epoch) is False:
             await coord.async_curtail("off")
 
     def _schedule_wake(self, coord, mac: str, delay_s: float,
@@ -658,6 +670,10 @@ class ZoneController:
             ok = await coord.async_apply_limit_now(target)
             if not ok:
                 # Could not set the safe target watts: do not energize.
+                if ok is None and self._safety_epoch == epoch:
+                    # Merely called off (a sensor-loss hold). The miner never
+                    # ran, so it owes no rest before the next start.
+                    self.allocator.abandon_start(mac, self.hass.loop.time())
                 return
         # Re-verify after the await with the exact same predicate: a safety
         # event, unload, poll failure, fresh latch, lost selectable range, or a

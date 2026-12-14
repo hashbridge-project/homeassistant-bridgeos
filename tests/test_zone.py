@@ -221,14 +221,15 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
         second = SimpleNamespace(
             stable_id="second", last_update_success=True,
             data={"power": self.coord.data["power"], "curtail": {"level": "none"}},
-            async_set_power_limit=AsyncMock(),
+            async_set_power_limit=AsyncMock(), zone_write_epoch=0,
         )
         self.hass.data[DOMAIN]["second"] = SimpleNamespace(coordinator=second)
         await self.tick(60, 19)
         self.assertEqual(budget.native_max_value, 7524)
         self.assertEqual(self.zone.demand_w, 5000)
         self.assertEqual(self.watts, [2500])
-        second.async_set_power_limit.assert_awaited_once_with(2500)
+        second.async_set_power_limit.assert_awaited_once_with(
+            2500, zone_epoch=0)
 
     async def test_overshoot_hysteresis_and_dwell(self):
         self.assertEqual(self.zone.regulation_mode, REGULATION_THROTTLE_THEN_CURTAIL)
@@ -898,3 +899,262 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.coord._schedule_owns_watts(polled))
         await self.coord.async_set_power_limit(1500)  # self.data: no window
         self.assertEqual(self.watts, [1500])
+
+    # ---- RO-3 write-epoch / reconcile-grace / operator-edit regressions ---
+    def _hold_last_at(self, live_w):
+        """A miner limited to ``live_w`` under HOLD_LAST, before a cap cut."""
+        self.zone.sensor_policy = POLICY_HOLD_LAST
+        self.zone._last_cap = 3762
+        self.coord.data["settings"]["power_limit_w"] = live_w
+
+    async def _cut_cap(self):
+        self.zone.budget_w = 1500
+        await self.tick(15, "unknown")
+
+    def _on_settings_put(self, during, fail=True):
+        """Run ``during`` while a PUT is in flight, then fail or land it."""
+        async def submit(method, path, payload):
+            if path == "/v1/settings":
+                self.puts.append(payload["power_limit_w"])
+                await during()
+                if fail:
+                    raise BridgeOSJobError("refused", status="rejected")
+            return await self.submit(method, path, payload)
+
+        self.puts = []
+        self.coord.api.submit_and_await = submit
+
+    def _on_revision_get(self, during):
+        del self.coord.data["settings"]["desired_revision"]
+
+        async def get(_path):
+            await during()
+            return {"desired_revision": 1}
+
+        self.coord.api.get = get
+
+    async def test_cap_cut_during_revision_get_revokes_zone_write(self):
+        # The pre-wake path only ever lowers a limit, so it starts at 3,762 W.
+        for name, live, target in (("async_set_power_limit", 1500, 3762),
+                                   ("async_apply_limit_now", 3762, 2500)):
+            with self.subTest(name):
+                self.setUp()
+                self._hold_last_at(live)
+                self._on_revision_get(self._cut_cap)
+                self.assertFalse(await getattr(self.coord, name)(target))
+                self.assertEqual(self.watts, [])
+                self.assertIsNone(self.coord._wear.pending_w)
+                self.assertFalse(self.coord._wear._in_flight)
+
+    async def test_cap_cut_during_failing_put_is_not_retried(self):
+        for name, live, target in (("async_set_power_limit", 1500, 3762),
+                                   ("async_apply_limit_now", 3762, 2500)):
+            with self.subTest(name):
+                self.setUp()
+                self._hold_last_at(live)
+                self._on_settings_put(self._cut_cap)
+                self.assertFalse(await getattr(self.coord, name)(target))
+                self.assertEqual(self.puts, [target])
+                self.assertIsNone(self.coord._wear.pending_w)
+                self.assertIsNone(self.coord._wear.retry_after)
+                self.coord._arm_flush.assert_not_called()
+                self.now = 61
+                await self.coord._flush_pending(None)
+                self.assertEqual(self.puts, [target])
+
+    async def test_window_opening_during_failing_put_is_not_retried(self):
+        async def open_window():
+            self._window(2000)
+
+        self._on_settings_put(open_window)
+        await self.coord.async_set_power_limit(1500)
+        self.assertIsNone(self.coord._wear.pending_w)
+        self.assertIsNone(self.coord._wear.retry_after)
+        self.coord._arm_flush.assert_not_called()
+
+    async def test_unrevoked_failed_zone_write_is_still_retried(self):
+        self._fail_settings_writes()
+        await self.coord.async_set_power_limit(1500)
+        self.assertEqual(self.coord._wear.pending_w, 1500)
+        self.coord._arm_flush.assert_called_with(15.0)
+
+    async def test_cap_cut_revokes_prewake_waiting_on_the_lock(self):
+        # Safety epoch aside, the pre-wake PUT itself must never be sent.
+        mac = self.coord.stable_id
+        self._hold_last_at(3762)
+        self.coord.data["curtail"] = {"level": "off"}
+        self.zone.demand_w = 2500
+        self.zone._target_active = {mac}
+        self.zone._target_watts = {mac: 2500}
+        async with self.coord._power_write_lock:
+            wake = asyncio.create_task(self.zone._do_wake(
+                self.coord, mac, 2500, self.zone._safety_epoch))
+            await asyncio.sleep(0)
+            await self._cut_cap()
+        await wake
+        self.assertEqual(self.watts, [])
+        self.assertEqual(self.levels, [])
+
+    async def test_hold_last_revoked_start_is_retried_without_off_dwell(self):
+        # A sensor blip revokes the pre-wake write. The miner never ran, so it
+        # owes no off dwell once the sensor is back.
+        self.zone.sensor_policy = POLICY_HOLD_LAST
+        self.coord.data["curtail"] = {"level": "off"}
+        async with self.coord._power_write_lock:
+            await self.zone._async_control()
+            wake = asyncio.create_task(self.tasks.pop())
+            await asyncio.sleep(0)
+            await self.tick(5, "unknown")
+        await wake
+        self.assertEqual(self.levels, [])
+        await self.tick(15, 19)
+        self.assertEqual(self.levels, ["none"])
+
+    async def test_stale_dispatched_tasks_are_revoked_at_entry(self):
+        async def hold_last():
+            self.zone.sensor_policy = POLICY_HOLD_LAST
+            await self.zone._async_control()
+
+        async def unload():
+            await self.zone.async_shutdown()
+
+        async def miner_unload():
+            self.coord.async_shutdown_timers()
+
+        for revoke in (hold_last, unload, miner_unload):
+            for over_cap in ({}, {self.coord.stable_id: 3762}):
+                with self.subTest(revoke.__name__, over_cap=over_cap):
+                    self.setUp()
+                    await self.zone._dispatch(
+                        [MinerCommand(self.coord.stable_id, watts=2000)],
+                        {self.coord.stable_id: self.coord}, over_cap=over_cap)
+                    self.assertEqual(len(self.tasks), 1)
+                    self.room.state = "unknown"
+                    await revoke()
+                    await self.drain()
+                    self.assertEqual(self.watts, [])
+                    self.assertEqual(self.levels, [])
+
+    async def test_stale_zone_task_leaves_newer_targets_alone(self):
+        stale = self.coord.zone_write_epoch
+        self.coord.cancel_zone_power_write()
+        await self.coord.async_set_power_limit(1500)
+        self.now = 10
+        await self.coord.async_set_power_limit(1300)
+        await self.coord.async_set_power_limit(3762, zone_epoch=stale)
+        self.assertEqual(self.coord._wear.pending_w, 1300)
+
+    async def test_newest_over_cap_reduction_wins(self):
+        mac = self.coord.stable_id
+        for watts in (2000, 1500):
+            await self.zone._dispatch([MinerCommand(mac, watts=watts)],
+                                      {mac: self.coord}, over_cap={mac: 3762})
+        await self.drain()
+        self.assertEqual(self.watts, [1500])
+        self.assertEqual(self.levels, [])  # superseded, not failed: no park
+
+    async def test_superseded_reduction_that_fails_still_parks(self):
+        # Each tick supersedes the last reduction. If the PUT really failed the
+        # over-cap miner must be parked, not handed from tick to tick.
+        mac = self.coord.stable_id
+
+        async def next_tick():
+            self.coord.cancel_zone_power_write()
+
+        self._on_settings_put(next_tick)
+        await self.zone._dispatch([MinerCommand(mac, watts=1500)],
+                                  {mac: self.coord}, over_cap={mac: 3762})
+        await self.drain()
+        self.assertEqual(self.levels, ["off"])
+
+    async def test_drop_to_min_acts_within_grace_of_a_failed_park(self):
+        for budget, watts, levels in ((1500, [1000], []), (900, [], ["off"])):
+            with self.subTest(budget=budget):
+                self.setUp()
+                failed = []
+
+                async def fail_curtail(_method, _path, payload):
+                    failed.append(payload["level"])
+                    return {}  # the miner keeps hashing
+
+                self.coord.api.submit_and_await = fail_curtail
+                await self.zone.async_set_hvac_mode("off")
+                await self.drain()
+                self.assertEqual(failed, ["off"])
+                self.coord.api.submit_and_await = self.submit
+                self.zone.hvac_mode = "heat"
+                self.zone.sensor_policy = POLICY_DROP_TO_MIN
+                self.zone.budget_w = budget
+                await self.tick(15, "unavailable")
+                self.assertEqual(self.watts, watts)
+                self.assertEqual(self.levels, levels)
+
+    async def test_operator_edit_matching_revoked_zone_target_is_written(self):
+        entity = number.PowerLimitNumber(SimpleNamespace(
+            coordinator=self.coord, mac=self.coord.stable_id,
+            base_url="http://miner", read_only=False))
+
+        async def edit_during_window():
+            self._window(1800)
+            self.coord.cancel_zone_power_write()
+            await entity.async_set_native_value(2500)
+
+        async def during_get():
+            self._on_revision_get(edit_during_window)
+            await self.coord.async_set_power_limit(2500)
+
+        async def during_put():
+            self._on_settings_put(edit_during_window)
+            await self.coord.async_set_power_limit(2500)
+            self.assertEqual(self.puts, [2500])
+            self.coord.api.submit_and_await = self.submit
+
+        async def behind_lock():
+            async with self.coord._power_write_lock:
+                write = asyncio.create_task(
+                    self.coord.async_set_power_limit(2500))
+                await asyncio.sleep(0)
+                await edit_during_window()
+            await write
+
+        for scenario in (during_get, during_put, behind_lock):
+            with self.subTest(scenario.__name__):
+                self.setUp()
+                entity.coordinator = self.coord
+                await scenario()
+                self.assertEqual(self.watts, [])
+                self.assertEqual(self.coord._wear.pending_w, 2500)
+                self.coord._arm_flush.assert_called_with(0)
+                self.coord.data["settings"]["desired_revision"] = 1
+                await self.coord._flush_pending(None)
+                self.assertEqual(self.watts, [2500])
+
+    async def test_operator_edit_inside_deadband_is_written_exactly(self):
+        await self.coord.async_set_power_limit(2500, user_initiated=True)
+        self.now = 10
+        await self.coord.async_set_power_limit(2510, user_initiated=True)
+        self.assertEqual(self.watts, [2500])  # still spaced for flash wear
+        self.now = 61
+        await self.coord._flush_pending(None)
+        self.assertEqual(self.watts, [2500, 2510])
+        # The same value again is already in force: no flash write.
+        self.now = 130
+        await self.coord.async_set_power_limit(2510, user_initiated=True)
+        self.assertEqual(self.watts, [2500, 2510])
+        # A zone target inside the deadband is still suppressed.
+        self.now = 200
+        await self.coord.async_set_power_limit(2500)
+        self.assertEqual(self.watts, [2500, 2510])
+
+    async def test_operator_edit_ignores_snapshot_older_than_last_write(self):
+        # 1,500 W was written but no poll has landed since, so the snapshot
+        # still claims 3,762 W. Restoring 3,762 W must really be written.
+        async def submit(_method, _path, payload):
+            self.watts.append(payload["power_limit_w"])
+            return {}
+
+        self.coord.api.submit_and_await = submit
+        await self.coord.async_set_power_limit(1500)
+        self.now = 61
+        await self.coord.async_set_power_limit(3762, user_initiated=True)
+        self.assertEqual(self.watts, [1500, 3762])

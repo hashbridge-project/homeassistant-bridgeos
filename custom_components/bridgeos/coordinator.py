@@ -125,9 +125,10 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
         # Such an edit may update the saved base limit during a schedule power
         # window and is never cancelled on behalf of a zone.
         self._pending_user_initiated = False
-        # Bumped to revoke zone writes that were dispatched by the wear guard
-        # but are still waiting for the write lock.
-        self._zone_write_seq: int = 0
+        # Monotonic; bumped to revoke every zone write decided so far. Each zone
+        # write carries the epoch it was decided in and re-checks it after every
+        # await, up to the PUT itself and before arming a retry.
+        self._zone_write_epoch: int = 0
         # Set while a poll has seen the schedule take over the watts but has
         # not delivered its snapshot to ``self.data`` yet.
         self._polled_schedule_owns_watts = False
@@ -275,8 +276,19 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
         return sched.power_window_w is not None and sched.power_window_w > 0
 
     # ---- control writes (all refresh immediately on success) ----------------
+    @property
+    def zone_write_epoch(self) -> int:
+        """The epoch a zone write must carry to stay valid (see above)."""
+        return self._zone_write_epoch
+
+    def _zone_write_revoked(self, zone_epoch: int) -> bool:
+        """Whether a zone write decided in ``zone_epoch`` may no longer be sent."""
+        return (self._zone_write_epoch != zone_epoch
+                or self._schedule_owns_watts())
+
     async def async_set_power_limit(self, watts: float, *,
-                                    user_initiated: bool = False) -> None:
+                                    user_initiated: bool = False,
+                                    zone_epoch: Optional[int] = None) -> None:
         """Request a power-limit watt target through the NAND wear guard.
 
         Zone-originated writes (``user_initiated=False``) are suppressed while a
@@ -285,16 +297,25 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
         operator edit (``user_initiated=True``, e.g. the Power Limit number
         entity) always goes through, including when it has to wait out the wear
         interval first. The latest target wins, whoever asked for it.
+
+        ``zone_epoch`` is the ``zone_write_epoch`` at which the zone decided on
+        this target (default: now). A target revoked since then is dropped.
         """
-        if not user_initiated and self._schedule_owns_watts():
-            self.cancel_zone_power_write()
-            return
+        if zone_epoch is None:
+            zone_epoch = self._zone_write_epoch
+        if not user_initiated:
+            if self._zone_write_epoch != zone_epoch:
+                return  # stale: leave any newer queued target alone
+            if self._schedule_owns_watts():
+                self.cancel_zone_power_write()
+                return
         now = self.hass.loop.time()
-        decision = self._wear.request(watts, now)
+        decision = self._wear.request(watts, now,
+                                      user_initiated=user_initiated)
         self._pending_user_initiated = (
             user_initiated and self._wear.pending_w is not None)
         if decision.dispatch:
-            await self._commit_power(decision.watts,
+            await self._commit_power(decision.watts, zone_epoch,
                                      user_initiated=user_initiated)
         elif decision.schedule_at is not None:
             self._arm_flush(decision.schedule_at - now)
@@ -315,11 +336,11 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
     def cancel_zone_power_write(self) -> None:
         """Make sure no earlier zone-initiated watt target is written later.
 
-        Drops the target queued in the wear guard and revokes a dispatched
-        write that is still waiting for the write lock. A queued operator edit
-        is left alone.
+        Drops the target queued in the wear guard and revokes every zone write
+        already dispatched but not yet sent; one that is being sent right now is
+        not retried if it fails. A queued operator edit is left alone.
         """
-        self._zone_write_seq += 1
+        self._zone_write_epoch += 1
         if not self._pending_user_initiated:
             self._cancel_wear_flush()
             self._wear.pending_w = None
@@ -352,7 +373,9 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
         decision = self._wear.flush(now)
         if decision.dispatch:
             self._pending_user_initiated = False
-            await self._commit_power(decision.watts,
+            # Revoking drops a queued zone target on the spot, so one that is
+            # still queued here belongs to the current epoch.
+            await self._commit_power(decision.watts, self._zone_write_epoch,
                                      user_initiated=user_initiated)
         elif decision.schedule_at is not None:
             self._arm_flush(decision.schedule_at - now)
@@ -366,23 +389,34 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
                 return rev
         return None
 
-    async def _commit_power(self, watts: float, *,
-                            user_initiated: bool = False) -> bool:
+    def _effective_limit_w(self) -> Optional[float]:
+        """The limit in force: our write since the last poll, else the snapshot."""
+        applied = self._applied_in_poll
+        if applied is not None and applied[0] == self._poll_seq:
+            return float(applied[1])
+        return snapshot_power_limit_w(self.data)
+
+    def _abort_zone_write(self) -> Optional[bool]:
+        """Forget a revoked zone write: nothing was committed, nothing retries.
+
+        Returns the result to report (see :meth:`async_apply_limit_now`).
+        """
+        self._wear.note_aborted()
+        self._rearm_pending()
+        return False if self._schedule_owns_watts() else None
+
+    async def _commit_power(self, watts: float, zone_epoch: int, *,
+                            user_initiated: bool = False) -> Optional[bool]:
         """Commit a watt limit under the per-coordinator write lock.
 
-        Returns True on success (or when the limit is already in force), False
-        on failure, an active backoff, or a zone write that was called off.
+        Returns True on success (or when the limit is already in force), and a
+        falsy value on failure, an active backoff, or a revoked zone write.
         """
-        zone_write_seq = self._zone_write_seq
         async with self._power_write_lock:
             # A schedule power window may have opened, or the zone revoked this
             # write (cap drop, park), while we waited for the lock.
-            if not user_initiated and (
-                    self._zone_write_seq != zone_write_seq
-                    or self._schedule_owns_watts()):
-                self._wear.note_aborted()
-                self._rearm_pending()
-                return False
+            if not user_initiated and self._zone_write_revoked(zone_epoch):
+                return self._abort_zone_write()
             now = self.hass.loop.time()
             # Re-check inside the lock: a concurrent write (a stagger-timer
             # pre-wake apply and a poll-refresh flush can arrive together at
@@ -393,29 +427,31 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
                     and now < self._wear.retry_after):
                 self._queue_retry(watts, user_initiated)
                 return False
-            live = snapshot_power_limit_w(self.data)
-            if live is not None and abs(live - watts) <= self._wear.deadband_w:
+            # An operator's figure is only in force when it matches exactly.
+            live = self._effective_limit_w()
+            slack = 0.0 if user_initiated else self._wear.deadband_w
+            if live is not None and abs(live - int(round(watts))) <= slack:
                 self._wear.note_committed(watts, now)
                 self._rearm_pending()
                 return True
             return await self._commit_power_locked(
-                watts, user_initiated=user_initiated)
+                watts, zone_epoch, user_initiated=user_initiated)
 
-    async def _commit_power_locked(self, watts: float, *,
-                                   user_initiated: bool = False) -> bool:
+    async def _commit_power_locked(self, watts: float, zone_epoch: int, *,
+                                   user_initiated: bool = False
+                                   ) -> Optional[bool]:
         """Issue the actual power-limit write. Caller holds ``_write_lock``."""
         try:
             revision = self._current_revision()
             if revision is None:
                 fresh = await self.api.get("/v1/settings")
                 revision = fresh.get("desired_revision")
-                # That read yielded: a power window may have opened meanwhile.
-                if not user_initiated and self._schedule_owns_watts():
-                    self._wear.note_aborted()
-                    self._rearm_pending()
-                    return False
             if not isinstance(revision, int):
                 raise BridgeOSApiError("settings revision unavailable")
+            # Last check before sending: that read yielded, so a power window
+            # may have opened, or the zone revoked this write, meanwhile.
+            if not user_initiated and self._zone_write_revoked(zone_epoch):
+                return self._abort_zone_write()
             await self.api.set_power_limit(revision, watts)
         except (BridgeOSApiError, CannotConnect) as err:
             # The write did not succeed (e.g. refusal or an expected_revision
@@ -424,6 +460,12 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
             # and arm a bounded retry (never tight-loop, never silently drop).
             LOGGER.warning("BridgeOS power-limit write failed (%s): %s",
                            self.mac, err)
+            if not user_initiated and self._zone_write_revoked(zone_epoch):
+                # Revoked while it was being sent: never retry this target.
+                self._wear.note_aborted()
+                await self.async_request_refresh()
+                self._rearm_pending()
+                return False
             if self._wear.pending_w is None:
                 self._pending_user_initiated = user_initiated
             self._wear.note_failed(watts, self.hass.loop.time(),
@@ -441,14 +483,22 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
         self._rearm_pending()
         return True
 
-    async def async_apply_limit_now(self, watts: float) -> bool:
+    async def async_apply_limit_now(
+            self, watts: float, *,
+            zone_epoch: Optional[int] = None) -> Optional[bool]:
         """Commit a zone's watt limit now, bypassing the wear interval.
 
         Used before waking a parked miner and to pull an over-cap miner down.
         Returns True if the safe limit is in force (already at/below the target,
         or the write succeeded); False if a backoff is active, a schedule power
         window owns the watts, or the write failed, so the caller must NOT
-        energize the miner (or must park it).
+        energize the miner (or must park it); None if a later zone decision
+        revoked this write before it was sent, so the caller must leave the
+        miner to that decision.
+
+        ``zone_epoch`` is the ``zone_write_epoch`` at which the zone decided on
+        this target. Without it the target is decided now, and supersedes every
+        earlier zone write.
 
         Every decision is made INSIDE the per-coordinator write lock, with no
         fast-return beforehand: acquiring the lock first means an in-flight
@@ -460,9 +510,11 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
         # (1166.667) would write int(round(.)) = 1167 and then fail the later
         # 1167 <= 1166.667 skip check, re-writing forever.
         wanted_w = int(math.floor(float(watts)))
-        # This target supersedes anything the zone asked for earlier: an older,
-        # higher one must not flush on top of it.
-        self.cancel_zone_power_write()
+        if zone_epoch is None:
+            # This target supersedes anything the zone asked for earlier: an
+            # older, higher one must not flush on top of it.
+            self.cancel_zone_power_write()
+            zone_epoch = self._zone_write_epoch
         async with self._power_write_lock:
             # Validate against the CURRENT snapshot's selectable range, read
             # INSIDE the lock so a range that changed while we waited is
@@ -478,6 +530,8 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
             # now would clobber the saved base limit under the firmware.
             if self._schedule_owns_watts():
                 return False
+            if self._zone_write_epoch != zone_epoch:
+                return None
             power = self.data.get("power") or {}
             bounds = normalize_watt_bounds(power.get("selectable_min_w"),
                                            power.get("selectable_max_w"))
@@ -499,7 +553,7 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
                 # higher write landed in the same generation.
                 if applied[1] <= wanted_w:
                     return True
-                return await self._commit_power_locked(wanted_w)
+                return await self._commit_power_locked(wanted_w, zone_epoch)
             # New poll generation (or nothing written yet this generation): rely
             # on the live snapshot with NO deadband slack. Skip only when the
             # live limit is known AND already at/below target AND our last write
@@ -510,7 +564,7 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
             if (live is not None and live <= wanted_w
                     and (last is None or last <= wanted_w)):
                 return True
-            return await self._commit_power_locked(wanted_w)
+            return await self._commit_power_locked(wanted_w, zone_epoch)
 
     async def async_curtail(self, level: str,
                             bypass_delay: Optional[bool] = None) -> None:
@@ -623,9 +677,8 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
 
     @callback
     def async_shutdown_timers(self) -> None:
-        if self._wear_unsub is not None:
-            self._wear_unsub()
-            self._wear_unsub = None
+        self.cancel_zone_power_write()
+        self._cancel_wear_flush()
 
 
 @dataclass

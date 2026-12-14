@@ -230,3 +230,31 @@ class ScheduleAwareAllocatorTests(unittest.TestCase):
         allocator.abandon_start("a", 16)
         self.assertNotIn("a", allocator.active_macs())
         self.assertTrue(allocator.allocate(1500, members, 30)[0].wake)
+
+    def test_hold_min_acts_on_live_miner_after_failed_park(self):
+        # RO-3: the park failed, so the miner is still hashing although the
+        # allocator tracks it as off for the reconcile grace.
+        live = [MinerInfo("a", True, 1000, 3000, False, desired_w=3000)]
+        for cap, expected in ((1500, MinerCommand("a", watts=1000)),
+                              (900, MinerCommand("a", park=True))):
+            with self.subTest(cap=cap):
+                allocator = ZoneAllocator()
+                allocator.force_off(live, 0)
+                self.assertNotIn("a", allocator.active_macs())
+                self.assertEqual(allocator.hold_min(live, 15, cap_w=cap),
+                                 [expected])
+                # A park that keeps failing is retried every tick.
+                self.assertEqual(allocator.hold_min(live, 30, cap_w=cap),
+                                 [expected])
+
+    def test_hold_min_gives_live_miners_the_cap_first(self):
+        # "a" is tracked as on but already parked live; it must not take the
+        # headroom of "b", which is really running.
+        allocator = ZoneAllocator()
+        running = [MinerInfo(m, True, 1000, 3000, False) for m in "ab"]
+        allocator.allocate(6000, running, 0)
+        allocator._changed_at["a"] = 0
+        members = [MinerInfo("a", True, 1000, 3000, True), running[1]]
+        self.assertEqual(allocator.hold_min(members, 15, cap_w=1500),
+                         [MinerCommand("b", watts=1000),
+                          MinerCommand("a", park=True)])

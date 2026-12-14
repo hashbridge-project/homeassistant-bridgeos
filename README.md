@@ -112,7 +112,8 @@ reduced is parked. An automation that lowers **Zone Power Budget** often can
 therefore write to flash more often than the interval, so step the budget
 coarsely. Zone targets still waiting in the guard are cancelled when the cap
 drops, a miner is parked, or the sensor is lost. Your own **Power Limit** edits
-stay queued, and are saved even while a schedule power window is active.
+stay queued, and are saved even while a schedule power window is active. They
+skip the deadband, so the exact figure you enter is what gets saved.
 
 ## Schedule services
 Four domain services edit a miner's on-board schedule. Each targets one or more

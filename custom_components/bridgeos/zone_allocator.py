@@ -385,6 +385,9 @@ class ZoneAllocator:
         temperature is unknown -- and it certainly cannot be left running above
         the cap. The same goes for a running miner whose selectable bounds are
         missing or invalid: there is no ``min_w`` to hold it at.
+
+        "Running" follows the LIVE snapshot, even within the reconcile grace: a
+        miner whose park failed is tracked as off but still draws power.
         """
         members = _normalize_members(members)
         for m in members:
@@ -392,15 +395,19 @@ class ZoneAllocator:
         self._prune(members)
         self._accrue(now)
         self._reconcile(members, now)
+        for m in members:
+            if m.healthy and m.reachable and not m.curtailed:
+                self._on[m.mac] = True  # manage every drawing miner
         cap = float("inf") if cap_w is None else max(0.0, cap_w)
         commands: list[MinerCommand] = []
         floor = 0.0
-        # Hold the most-rested running flexible miners first; shed the rest once
-        # the running floor would breach the cap.
+        # Hold the most-rested running flexible miners first (those drawing live
+        # ahead of those merely tracked as on); shed the rest once the running
+        # floor would breach the cap.
         running_flex = sorted(
             (m for m in members
              if m.healthy and not _is_pinned(m) and self._on.get(m.mac, False)),
-            key=lambda m: (self.runtime_s(m.mac), m.mac))
+            key=lambda m: (m.curtailed, self.runtime_s(m.mac), m.mac))
         for m in running_flex:
             if floor + m.min_w <= cap + 1e-9:
                 floor += m.min_w

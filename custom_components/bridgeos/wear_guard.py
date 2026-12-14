@@ -8,7 +8,8 @@ every watt update is routed through this coalescer:
 * Rapid subsequent updates coalesce in memory; only the latest pending target
   is flushed, automatically, once ``min_interval_s`` has elapsed.
 * Updates within ``deadband_w`` of the last committed target are ignored and
-  cancel any pending flush that has converged back inside the deadband.
+  cancel any pending flush that has converged back inside the deadband. An
+  explicit operator edit is never ignored, only spaced out.
 
 This module is pure: it decides *what* to do and *when*, driven by an injected
 ``now`` timestamp (seconds). The coordinator owns the actual timer and the
@@ -72,14 +73,19 @@ class WearGuard:
             return float("inf")
         return now - self.last_sent_time
 
-    def request(self, target_w: float, now: float) -> WearDecision:
+    def request(self, target_w: float, now: float, *,
+                user_initiated: bool = False) -> WearDecision:
         """Register a desired watt target and decide what to do with it.
 
         A ``dispatch`` decision only *intends* a write; the caller must call
         :meth:`note_committed` after the write succeeds (or :meth:`note_failed`
         if it does not) so the committed figure is recorded only on success.
+
+        An operator edit (``user_initiated``) skips the deadband: the exact
+        figure is wanted, and the in-flight write it is close to may yet be
+        revoked or fail. It still honours the minimum interval and backoff.
         """
-        if self._within_deadband(target_w):
+        if not user_initiated and self._within_deadband(target_w):
             # Converged back inside the deadband: nothing to write, and any
             # coalesced flush (or failed-write backoff) is no longer needed.
             self.pending_w = None
