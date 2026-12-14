@@ -39,7 +39,13 @@ from .api_core import (
     snapshot_mac,
     snapshot_power_limit_w,
 )
-from .schedules import ScheduleError, delete_rule, schedules_body, upsert_rule
+from .schedules import (
+    ScheduleError,
+    delete_rule,
+    extract_schedule_state,
+    schedules_body,
+    upsert_rule,
+)
 from .const import (
     AUTH_TIER_ADMIN,
     AUTH_TIER_OPEN_READ,
@@ -228,10 +234,47 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
             schedules = None
         if isinstance(snapshot, dict) and schedules is not None:
             snapshot["schedules_doc"] = schedules
+            # If the firmware has opened a schedule power window (or paused the
+            # miner), it now owns the watts: a wear-guard timer armed BEFORE the
+            # window began must never fire a stale PUT /v1/settings over it.
+            # Cancel the pending flush and drop its queued target here, the
+            # moment the window is observed in the fresh snapshot.
+            if self._schedule_owns_watts(snapshot):
+                self._cancel_wear_flush()
+                self._wear.pending_w = None
+
+    def _schedule_owns_watts(self, snapshot: Any = None) -> bool:
+        """Whether the firmware schedule currently owns this miner's watts.
+
+        True while a schedule power window is in force, or the miner is paused
+        by its own schedule (``schedule_off`` / idle-pause / unsynced
+        hold-paused): in either case the zone must not issue a wear-guarded
+        ``PUT /v1/settings``. Evaluated against ``snapshot`` when given (the
+        in-flight poll), otherwise the last delivered snapshot.
+        """
+        data = self.data if snapshot is None else snapshot
+        if not isinstance(data, dict):
+            return False
+        sched = extract_schedule_state(data)
+        if sched.schedule_paused:
+            return True
+        return sched.power_window_w is not None and sched.power_window_w > 0
 
     # ---- control writes (all refresh immediately on success) ----------------
-    async def async_set_power_limit(self, watts: float) -> None:
-        """Request a power-limit watt target through the NAND wear guard."""
+    async def async_set_power_limit(self, watts: float, *,
+                                    user_initiated: bool = False) -> None:
+        """Request a power-limit watt target through the NAND wear guard.
+
+        Zone-originated writes (``user_initiated=False``) are suppressed while a
+        firmware schedule power window owns the watts: writing would fight the
+        firmware, so the queued wear-guard target is dropped and any armed flush
+        cancelled instead. An explicit operator edit (``user_initiated=True``,
+        e.g. the Power Limit number entity) always goes through.
+        """
+        if not user_initiated and self._schedule_owns_watts():
+            self._cancel_wear_flush()
+            self._wear.pending_w = None
+            return
         now = self.hass.loop.time()
         decision = self._wear.request(watts, now)
         if decision.dispatch:
@@ -245,8 +288,20 @@ class BridgeOSDataCoordinator(DataUpdateCoordinator[dict]):
         self._wear_unsub = async_call_later(
             self.hass, max(0.0, delay_s), self._flush_pending)
 
+    def _cancel_wear_flush(self) -> None:
+        """Cancel a pending wear-guard flush timer, if one is armed."""
+        if self._wear_unsub is not None:
+            self._wear_unsub()
+            self._wear_unsub = None
+
     async def _flush_pending(self, _now) -> None:
         self._wear_unsub = None
+        # A schedule power window may have opened after this flush was armed:
+        # the firmware now owns the watts, so drop the stale coalesced target
+        # rather than committing a PUT /v1/settings over the window.
+        if self._schedule_owns_watts():
+            self._wear.pending_w = None
+            return
         now = self.hass.loop.time()
         decision = self._wear.flush(now)
         if decision.dispatch:

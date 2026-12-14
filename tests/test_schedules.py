@@ -184,6 +184,52 @@ class ApiScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(getattr(ctx.exception, "reason", None),
                          "no_active_window")
 
+    async def test_async_202_without_pollable_handle_fails_closed(self):
+        # RO-1: a 202/Accepted whose body carries no valid instance/request_id
+        # is a malformed async acknowledgement. It must NOT be returned as an
+        # unpolled success -- the write may never have committed.
+        for body in ({}, {"status": "accepted"},
+                     {"instance": "miner", "terminal": False},
+                     {"request_id": "r1", "status": "pending"}):
+            async def transport(method, path, *, json_body=None, headers=None,
+                                _b=body):
+                return TransportResponse(202, _b)
+
+            client = _admin_client(transport)
+            with self.subTest(body=body):
+                with self.assertRaises(BridgeOSApiError):
+                    await client.submit_and_await("PUT", "/v1/schedules", {})
+
+    async def test_async_non_terminal_body_without_handle_fails_closed(self):
+        # Even at a 200, a body that advertises a still-running job but gives no
+        # pollable handle is malformed and fails closed.
+        async def transport(method, path, *, json_body=None, headers=None):
+            return TransportResponse(200, {"status": "running"})
+
+        client = _admin_client(transport)
+        with self.assertRaises(BridgeOSApiError):
+            await client.submit_and_await("POST", "/v1/schedules:skip", {})
+
+    async def test_sync_200_non_job_body_is_returned_unchanged(self):
+        # A synchronous 200 that is not a job at all (e.g. locate) is returned
+        # as-is -- the fail-closed guard must not break synchronous writes.
+        async def transport(method, path, *, json_body=None, headers=None):
+            return TransportResponse(200, {"located": True})
+
+        client = _admin_client(transport)
+        result = await client.submit_and_await("POST", "/v1/system:locate", {})
+        self.assertEqual(result, {"located": True})
+
+    async def test_terminal_success_without_handle_is_returned(self):
+        # A 202 that is already terminally successful (no polling needed) is
+        # accepted rather than failed closed.
+        async def transport(method, path, *, json_body=None, headers=None):
+            return TransportResponse(202, {"status": "applied", "terminal": True})
+
+        client = _admin_client(transport)
+        result = await client.submit_and_await("PUT", "/v1/settings", {})
+        self.assertEqual(result["status"], "applied")
+
 
 class ExtractScheduleStateTests(unittest.TestCase):
     def test_missing_document_is_unavailable(self):
@@ -275,6 +321,85 @@ class ExtractScheduleStateTests(unittest.TestCase):
             **SAMPLE_DOC, "enabled": False}})
         self.assertEqual(disabled.status, "disabled")
         self.assertFalse(disabled.schedule_paused)
+
+    def test_missing_document_honours_live_curtail_schedule_off(self):
+        # RO-1: GET /v1/schedules temporarily missing, but a live schedule_off
+        # curtail hold is in force -- the zone must still see a pause and never
+        # resume the miner.
+        state = extract_schedule_state(
+            {"curtail": {"level": "off", "source": "schedule"}})
+        self.assertFalse(state.available)
+        self.assertTrue(state.schedule_paused)
+        self.assertEqual(state.status, "paused")
+
+    def test_missing_document_honours_live_latch_schedule_off(self):
+        state = extract_schedule_state(
+            {"curtail": {"level": "off", "source": "operator"},
+             "latch_doc": {"latched": True, "hold": {"reason": "schedule_off"}}})
+        self.assertFalse(state.available)
+        self.assertTrue(state.schedule_paused)
+        self.assertEqual(state.status, "paused")
+
+    def test_missing_document_without_hold_stays_unavailable(self):
+        state = extract_schedule_state({"curtail": {"level": "none"}})
+        self.assertFalse(state.available)
+        self.assertFalse(state.schedule_paused)
+        self.assertIsNone(state.status)
+
+    def test_not_evaluating_does_not_synthesize_pause_from_stale_action(self):
+        # RO-1: a stale effective_action must not be read as a live pause when
+        # the firmware reports it is not evaluating and no live basis stands.
+        doc = {**SAMPLE_DOC, "status": {
+            "clock": {"state": "synced"}, "evaluating": False,
+            "active_rule": 1,
+            "effective_action": {"kind": "idle_pause", "level": "off"}}}
+        state = extract_schedule_state({"schedules_doc": doc,
+                                        "curtail": {"level": "none"}})
+        self.assertFalse(state.schedule_paused)
+        self.assertNotEqual(state.status, "paused")
+
+    def test_not_evaluating_with_schedule_basis_still_pauses(self):
+        # ...unless the live active-profile basis confirms a schedule stands.
+        doc = {**SAMPLE_DOC, "status": {
+            "clock": {"state": "synced"}, "evaluating": False,
+            "active_rule": 1,
+            "effective_action": {"kind": "idle_pause", "level": "off"}}}
+        state = extract_schedule_state({
+            "schedules_doc": doc, "curtail": {"level": "none"},
+            "profiles_doc": {"active": {"basis": "schedule"}}})
+        self.assertTrue(state.schedule_paused)
+        self.assertEqual(state.status, "paused")
+
+    def test_skipped_suppresses_stale_power_window(self):
+        # RO-1: when the active window is being skipped the firmware clears it
+        # to saved settings, so do not claim an active schedule power window.
+        doc = {**SAMPLE_DOC, "status": {
+            "clock": {"state": "synced"}, "evaluating": True,
+            "skip_until_unix": 1795031111, "power_window_w": 5000,
+            "active_rule": 2,
+            "effective_action": {"kind": "power_cap_w", "watts": 5000}}}
+        state = extract_schedule_state({"schedules_doc": doc,
+                                        "curtail": {"level": "none"}})
+        self.assertEqual(state.status, "skipped")
+        self.assertIsNone(state.power_window_w)
+
+    def test_skipped_keeps_window_when_basis_schedule(self):
+        doc = {**SAMPLE_DOC, "status": {
+            "clock": {"state": "synced"}, "evaluating": True,
+            "skip_until_unix": 1795031111, "power_window_w": 5000}}
+        state = extract_schedule_state({
+            "schedules_doc": doc, "curtail": {"level": "none"},
+            "profiles_doc": {"active": {"basis": "schedule"}}})
+        self.assertEqual(state.power_window_w, 5000)
+
+    def test_not_evaluating_suppresses_stale_power_window(self):
+        doc = {**SAMPLE_DOC, "status": {
+            "clock": {"state": "synced"}, "evaluating": False,
+            "power_window_w": 5000}}
+        state = extract_schedule_state({"schedules_doc": doc,
+                                        "curtail": {"level": "none"}})
+        self.assertIsNone(state.power_window_w)
+        self.assertNotEqual(state.status, "power_window")
 
 
 class RuleHelperTests(unittest.TestCase):

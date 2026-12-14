@@ -110,3 +110,79 @@ class ScheduleAwareAllocatorTests(unittest.TestCase):
         commands = allocator.allocate(6000, members, 0, cap_w=4000)
         parked = self._cmd(commands, "p")
         self.assertTrue(parked.park)
+
+    def test_fractional_pinned_watts_rounded_up_rejected_under_cap(self):
+        # RO-1: a 1,500.9 W window must be accounted at ceil=1,501 W and shed
+        # under a 1,500 W cap, never floored to 1,500 W and admitted.
+        allocator = ZoneAllocator()
+        members = [MinerInfo("p", True, 1000, 3000, False,
+                             schedule_power_w=1500.9)]
+        commands = allocator.allocate(6000, members, 0, cap_w=1500)
+        self.assertTrue(self._cmd(commands, "p").park)
+        # The same window fits a 1,501 W cap (rounded up, not down).
+        allocator2 = ZoneAllocator()
+        commands2 = allocator2.allocate(6000, members, 0, cap_w=1501)
+        self.assertFalse(bool(self._cmd(commands2, "p").park))
+
+    def test_non_finite_or_nonpositive_schedule_power_is_not_pinned(self):
+        # RO-1: inf/nan/<=0 schedule_power_w must never reach ceil()/int() and
+        # raise -- such a miner is treated as an ordinary flexible unit.
+        for bad in (float("inf"), float("nan"), 0, -5):
+            allocator = ZoneAllocator()
+            members = [MinerInfo("a", True, 1000, 2000, False,
+                                 schedule_power_w=bad)]
+            commands = allocator.allocate(1500, members, 0, cap_w=3000)
+            cmd = self._cmd(commands, "a")
+            with self.subTest(bad=bad):
+                self.assertIsNotNone(cmd)
+                # A flexible miner receives a real watt target (not pinned None).
+                self.assertIsNotNone(cmd.watts)
+
+    def test_hold_min_parks_pinned_and_sheds_flex_over_cap(self):
+        # RO-1 sensor-loss (DROP_TO_MIN): a running firmware-pinned miner cannot
+        # be throttled to min, so it is parked; flexible miners are held at
+        # min_w only while the running floor fits the cap.
+        allocator = ZoneAllocator()
+        members = [
+            MinerInfo("p", True, 1000, 3000, False, schedule_power_w=3000),
+            MinerInfo("f1", True, 1000, 2000, False),
+            MinerInfo("f2", True, 1000, 2000, False),
+        ]
+        commands = allocator.hold_min(members, 0, cap_w=1500)
+        by = {c.mac: c for c in commands}
+        self.assertEqual(by["f1"].watts, 1000)   # first flex held at min
+        self.assertTrue(by["f2"].park)           # second flex over cap -> shed
+        self.assertTrue(by["p"].park)            # pinned, uncontrollable -> shed
+        self.assertFalse(by["f1"].park)
+
+    def test_hold_min_without_cap_holds_flex_at_min(self):
+        allocator = ZoneAllocator()
+        members = [MinerInfo("f", True, 1000, 2000, False)]
+        commands = allocator.hold_min(members, 0)
+        self.assertEqual(commands, [MinerCommand(mac="f", watts=1000)])
+
+    def test_shed_over_cap_parks_pinned_first_until_within_cap(self):
+        # RO-1 hold-last: a lowered cap sheds the pinned (uncontrollable) draw
+        # first, leaving the flexible miner (within cap) running.
+        allocator = ZoneAllocator()
+        members = [
+            MinerInfo("p", True, 3000, 3000, False, schedule_power_w=3000),
+            MinerInfo("f", True, 1000, 2000, False, desired_w=1500),
+        ]
+        self.assertEqual(allocator.shed_over_cap(members, 0, 6000), [])
+        commands = allocator.shed_over_cap(members, 60, 1500)
+        self.assertEqual([c.mac for c in commands], ["p"])
+        self.assertTrue(commands[0].park)
+
+    def test_force_off_parks_reachable_miner_missing_bounds(self):
+        # RO-1: a hard safety park needs no watt bounds. A reachable miner whose
+        # selectable bounds are missing (healthy=False) is STILL parked.
+        allocator = ZoneAllocator()
+        members = [MinerInfo("a", False, 0.0, 0.0, False, reachable=True)]
+        self.assertEqual(allocator.force_off(members, 0),
+                         [MinerCommand(mac="a", park=True)])
+
+    def test_force_off_skips_unreachable_miner(self):
+        allocator = ZoneAllocator()
+        members = [MinerInfo("a", False, 0.0, 0.0, False, reachable=False)]
+        self.assertEqual(allocator.force_off(members, 0), [])

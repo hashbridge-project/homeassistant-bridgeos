@@ -18,6 +18,7 @@ from custom_components.bridgeos.api_core import ApiClient, BridgeOSJobError
 from custom_components.bridgeos.schedules import ScheduleError
 from custom_components.bridgeos.const import (
     DOMAIN,
+    POLICY_DROP_TO_MIN,
     POLICY_HOLD_LAST,
     PRESET_ECO,
     REGULATION_THROTTLE_ONLY,
@@ -480,3 +481,117 @@ class ZoneTests(unittest.IsolatedAsyncioTestCase):
         self._wire_schedule_api([5, 6], put)
         await self.coord.async_set_schedules_enabled(True)
         self.assertEqual(attempts, [5, 6])  # re-read at the new revision
+
+    # ---- RO-1 hard-cap / safety-park regressions --------------------------
+    async def test_drop_to_min_sheds_pinned_over_cap(self):
+        # Sensor lost under DROP_TO_MIN: a firmware-pinned 3,000 W window miner
+        # cannot be throttled to min, so it is parked -- never left drawing over
+        # a 1,500 W budget cap with the room temperature unknown.
+        self.zone.sensor_policy = POLICY_DROP_TO_MIN
+        self.coord.data["curtail"] = {"level": "none"}
+        self._schedules_doc(active_rule=1, power_window_w=3000,
+                            effective_action={"kind": "power_cap_w",
+                                              "watts": 3000})
+        self.zone.budget_w = 1500
+        await self.tick(0, "unavailable")  # ambient None -> sensor fault
+        self.assertTrue(self.zone.sensor_fault)
+        self.assertEqual(self.levels, ["off"])
+        self.assertEqual(self.watts, [])  # firmware-owned: no PUT /v1/settings
+
+    async def test_hold_last_sheds_pinned_when_cap_drops(self):
+        # Hold-last keeps running miners untouched, but if the budget drops
+        # below a firmware-pinned window the miner is shed, not left over-cap.
+        self.zone.sensor_policy = POLICY_HOLD_LAST
+        self.coord.data["curtail"] = {"level": "none"}
+        self._schedules_doc(active_rule=1, power_window_w=3000,
+                            effective_action={"kind": "power_cap_w",
+                                              "watts": 3000})
+        await self.tick(0, 19)  # normal tick establishes _last_cap = 3000
+        self.assertEqual(self.levels, [])
+        self.zone.budget_w = 1500  # breaker/budget lowered beneath the window
+        await self.tick(15, "unknown")  # ambient None -> hold-last branch
+        self.assertTrue(self.zone.sensor_fault)
+        self.assertEqual(self.levels, ["off"])
+        self.assertEqual(self.watts, [])
+
+    async def test_hvac_off_parks_miner_with_missing_bounds(self):
+        # force_off is a bare curtail:off and needs no selectable bounds: a
+        # reachable miner whose bounds dropped to null is STILL parked.
+        self.coord.data["power"] = {"selectable_min_w": None,
+                                    "selectable_max_w": None}
+        self.coord.data["curtail"] = {"level": "none"}
+        await self.zone.async_set_hvac_mode("off")
+        await self.drain()
+        self.assertEqual(self.levels, ["off"])
+
+    async def test_do_wake_skips_settings_write_for_pinned_window(self):
+        # A staggered wake whose miner entered a schedule power window during
+        # the delay must NOT write PUT /v1/settings -- the firmware owns it.
+        mac = self.coord.stable_id
+        self.coord.data["curtail"] = {"level": "none"}
+        self._schedules_doc(active_rule=1, power_window_w=2000,
+                            effective_action={"kind": "power_cap_w",
+                                              "watts": 2000})
+        self.coord.async_apply_limit_now = AsyncMock(return_value=True)
+        self.coord.async_curtail = AsyncMock()
+        self.zone._last_cap = 3000
+        self.zone.demand_w = 1000
+        self.zone._hard_park = False
+        self.zone._target_active = {mac}
+        self.zone._target_watts = {mac: 1800}
+        await self.zone._do_wake(self.coord, mac, 1800, self.zone._safety_epoch)
+        self.coord.async_apply_limit_now.assert_not_awaited()
+        self.coord.async_curtail.assert_awaited_once_with("none",
+                                                          bypass_delay=True)
+
+    async def test_do_wake_applies_limit_for_unpinned_miner(self):
+        # The contrasting case: no window -> the current target watts ARE applied
+        # before the resume (and a failed apply aborts the resume).
+        mac = self.coord.stable_id
+        self.coord.data["curtail"] = {"level": "none"}
+        self.coord.data.pop("schedules_doc", None)
+        self.coord.async_apply_limit_now = AsyncMock(return_value=True)
+        self.coord.async_curtail = AsyncMock()
+        self.zone._last_cap = 3762
+        self.zone.demand_w = 1000
+        self.zone._hard_park = False
+        self.zone._target_active = {mac}
+        self.zone._target_watts = {mac: 1500}
+        await self.zone._do_wake(self.coord, mac, 1500, self.zone._safety_epoch)
+        self.coord.async_apply_limit_now.assert_awaited_once_with(1500)
+        self.coord.async_curtail.assert_awaited_once_with("none",
+                                                          bypass_delay=True)
+
+    # ---- RO-1 wear-guard suppression during power windows -----------------
+    async def test_zone_power_limit_suppressed_during_window(self):
+        # A zone-originated wear-guarded write is suppressed while the firmware
+        # owns the watts; an explicit operator (user_initiated) edit goes
+        # through.
+        self.coord.data["curtail"] = {"level": "none"}
+        self._schedules_doc(active_rule=1, power_window_w=2000,
+                            effective_action={"kind": "power_cap_w",
+                                              "watts": 2000})
+        await self.coord.async_set_power_limit(1200)  # zone write -> suppressed
+        self.assertEqual(self.watts, [])
+        self.assertIsNone(self.coord._wear.pending_w)
+        await self.coord.async_set_power_limit(1200, user_initiated=True)
+        self.assertEqual(self.watts, [1200])  # explicit edit always writes
+
+    async def test_attach_schedules_cancels_stale_wear_flush(self):
+        # A wear-guard flush armed before a window opened is cancelled the
+        # moment the fresh snapshot shows the window.
+        cancelled = []
+        self.coord._wear_unsub = lambda: cancelled.append(True)
+        self.coord._wear.pending_w = 1400
+
+        async def fetch_schedules():
+            return {"revision": 3, "enabled": True, "tz": "UTC",
+                    "rules": [], "status": {"clock": {"state": "synced"},
+                                            "power_window_w": 2000}}
+
+        self.coord.api.fetch_schedules = fetch_schedules
+        snapshot = {"curtail": {"level": "none"}}
+        await self.coord._attach_schedules(snapshot)
+        self.assertEqual(cancelled, [True])
+        self.assertIsNone(self.coord._wear_unsub)
+        self.assertIsNone(self.coord._wear.pending_w)

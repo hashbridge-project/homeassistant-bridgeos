@@ -387,6 +387,19 @@ def job_is_terminal(job: Any) -> bool:
     return status is not None and status not in _RUNNING_STATES
 
 
+def _claims_pending_job(data: Any) -> bool:
+    """Whether a body advertises a still-running job (without a pollable handle).
+
+    A response that reports a non-terminal/running status, or ``terminal:
+    false``, is claiming the write is still in flight. Combined with a missing
+    ``instance``/``request_id`` (so :func:`job_admitted` is False) it is a
+    malformed async acknowledgement that cannot be polled.
+    """
+    if not isinstance(data, dict):
+        return False
+    return data.get("terminal") is False or data.get("status") in _RUNNING_STATES
+
+
 def job_failed(job: Any) -> bool:
     """Whether a terminal job reports a refusal/failure rather than success."""
     if not isinstance(job, dict):
@@ -733,6 +746,20 @@ class ApiClient:
                 f"{data.get('error', {}).get('code', '')}"
             )
         if not job_admitted(data):
+            # Not a pollable job. A synchronous terminal success (e.g. a 200
+            # ``locate`` that is not a job at all) is returned unchanged. But a
+            # 202/Accepted acknowledgement -- or any body that advertises a
+            # still-running job -- carrying no pollable instance/request_id is
+            # malformed: fail CLOSED instead of returning an unpolled ``{}`` as
+            # if the async write had committed, unless the body is itself an
+            # already-terminal success.
+            terminal_success = job_is_terminal(data) and not job_failed(data)
+            if ((resp.status == 202 or _claims_pending_job(data))
+                    and not terminal_success):
+                raise BridgeOSApiError(
+                    f"{method} {path} -> HTTP {resp.status}: async job "
+                    "acknowledgement lacks a pollable instance/request_id"
+                )
             return data
         instance = data["instance"]
         request_id = data.get("request_id") or data.get("job_id")

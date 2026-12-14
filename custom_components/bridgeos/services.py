@@ -13,7 +13,7 @@ pure-Python core importable under a plain interpreter.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -24,7 +24,7 @@ from homeassistant.helpers import entity_registry as er
 
 from .api_core import BridgeOSApiError
 from .const import DOMAIN
-from .schedules import ScheduleError
+from .schedules import MAX_RULES, ScheduleError
 
 if TYPE_CHECKING:
     from .coordinator import BridgeOSDataCoordinator
@@ -63,6 +63,31 @@ _TARGET_SCHEMA = {
     vol.Optional(ATTR_ENTITY_ID): vol.All(cv.ensure_list, [cv.string]),
 }
 
+
+def _valid_rule_id(value: Any) -> int:
+    """Validate a schedule ``rule_id`` strictly as a true integer in range.
+
+    The ``services.yaml`` selector is a ``NumberSelector``, which may deliver an
+    integer-valued float (``1.0``) as well as an ``int``. Accept those by exact
+    value, but reject booleans (``True``/``False`` are ``int`` subclasses),
+    fractional floats (``1.9``), and anything outside ``1..MAX_RULES`` -- the
+    previous ``vol.Coerce(int)`` silently truncated ``1.9`` to ``1`` and
+    accepted ``True`` as ``1``.
+    """
+    if isinstance(value, bool):
+        raise vol.Invalid("rule_id must be an integer, not a boolean")
+    if isinstance(value, int):
+        rid = value
+    elif isinstance(value, float):
+        if not value.is_integer():
+            raise vol.Invalid("rule_id must be a whole number, not a fraction")
+        rid = int(value)
+    else:
+        raise vol.Invalid("rule_id must be an integer")
+    if not (1 <= rid <= MAX_RULES):
+        raise vol.Invalid(f"rule_id must be between 1 and {MAX_RULES}")
+    return rid
+
 _SET_SCHEDULES_SCHEMA = vol.Schema({
     **_TARGET_SCHEMA,
     vol.Required(ATTR_SCHEDULES): dict,
@@ -80,7 +105,7 @@ _UPSERT_SCHEMA = vol.Schema({
 
 _DELETE_SCHEMA = vol.Schema({
     **_TARGET_SCHEMA,
-    vol.Required(ATTR_RULE_ID): vol.All(vol.Coerce(int), vol.Range(min=1)),
+    vol.Required(ATTR_RULE_ID): _valid_rule_id,
 })
 
 _SKIP_SCHEMA = vol.Schema(_TARGET_SCHEMA)
@@ -106,9 +131,17 @@ def _resolve_coordinators(hass: HomeAssistant,
         device = dev_reg.async_get(device_id)
         if device is None:
             raise ServiceValidationError(f"unknown device id: {device_id}")
-        for entry_id in device.config_entries:
-            if entry_id in store:
-                entry_ids.append(entry_id)
+        # A caller that explicitly targets a device must have targeted a
+        # BridgeOS one: a device whose config entries include NONE this
+        # integration owns is a non-BridgeOS target. Fail loudly instead of
+        # silently dropping it (which, mixed with a valid miner, would run the
+        # service on fewer miners than the caller asked for). A BridgeOS zone
+        # device's entry is kept here and rejected as a zone below.
+        matched = [eid for eid in device.config_entries if eid in store]
+        if not matched:
+            raise ServiceValidationError(
+                f"{device_id} is not a BridgeOS miner device")
+        entry_ids.extend(matched)
     ent_reg = er.async_get(hass)
     for entity_id in data.get(ATTR_ENTITY_ID, []):
         entity = ent_reg.async_get(entity_id)
@@ -181,25 +214,41 @@ async def _async_skip(hass: HomeAssistant, call: ServiceCall) -> None:
 
 
 def async_setup_services(hass: HomeAssistant) -> None:
-    """Register the schedule services once (idempotent)."""
+    """Register the schedule services once (idempotent).
+
+    The handlers MUST be real coroutine functions (``async def``), not sync
+    ``lambda``s returning a coroutine: Home Assistant inspects the handler with
+    ``inspect.iscoroutinefunction`` to decide whether to ``await`` it. A sync
+    lambda fails that check, so HA would call it synchronously and leak the
+    returned coroutine unawaited -- the schedule write would never run (and warn
+    about a coroutine that was never awaited).
+    """
     if hass.services.has_service(DOMAIN, SERVICE_SKIP):
         return
 
+    async def _handle_set_schedules(call: ServiceCall) -> None:
+        await _async_set_schedules(hass, call)
+
+    async def _handle_upsert_rule(call: ServiceCall) -> None:
+        await _async_upsert_rule(hass, call)
+
+    async def _handle_delete_rule(call: ServiceCall) -> None:
+        await _async_delete_rule(hass, call)
+
+    async def _handle_skip(call: ServiceCall) -> None:
+        await _async_skip(hass, call)
+
     hass.services.async_register(
-        DOMAIN, SERVICE_SET_SCHEDULES,
-        lambda call: _async_set_schedules(hass, call),
+        DOMAIN, SERVICE_SET_SCHEDULES, _handle_set_schedules,
         schema=_SET_SCHEDULES_SCHEMA)
     hass.services.async_register(
-        DOMAIN, SERVICE_UPSERT_RULE,
-        lambda call: _async_upsert_rule(hass, call),
+        DOMAIN, SERVICE_UPSERT_RULE, _handle_upsert_rule,
         schema=_UPSERT_SCHEMA)
     hass.services.async_register(
-        DOMAIN, SERVICE_DELETE_RULE,
-        lambda call: _async_delete_rule(hass, call),
+        DOMAIN, SERVICE_DELETE_RULE, _handle_delete_rule,
         schema=_DELETE_SCHEMA)
     hass.services.async_register(
-        DOMAIN, SERVICE_SKIP,
-        lambda call: _async_skip(hass, call),
+        DOMAIN, SERVICE_SKIP, _handle_skip,
         schema=_SKIP_SCHEMA)
 
 

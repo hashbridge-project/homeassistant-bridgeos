@@ -50,6 +50,41 @@ def _clock_unsynced(state: Any) -> bool:
     return isinstance(state, str) and state not in _SYNCED_CLOCK_STATES
 
 
+def _live_schedule_off(snapshot: dict) -> bool:
+    """Whether a LIVE schedule_off hold is in force, independent of the document.
+
+    The authoritative evidence of a schedule pause -- ``curtail.source ==
+    "schedule"`` with ``level == "off"``, or a latch ``schedule_off`` hold --
+    does not depend on the ``GET /v1/schedules`` document, so it is honoured
+    even when that document is temporarily missing or errored.
+    """
+    curtail = snapshot.get("curtail") if isinstance(
+        snapshot.get("curtail"), dict) else {}
+    curtail_schedule_off = (
+        curtail.get("source") == "schedule" and curtail.get("level") == "off"
+    )
+    latch_schedule_off = _latch_reason_is(
+        snapshot.get("latch_doc"), "schedule_off")
+    return bool(curtail_schedule_off or latch_schedule_off)
+
+
+def _profiles_basis_is_schedule(snapshot: dict) -> bool:
+    """Whether the live active profile reports a ``schedule`` basis.
+
+    When the firmware's active profile basis is ``schedule``, a schedule window
+    genuinely stands even if the schedule document's ``status`` is momentarily
+    not-evaluating or skipped, so the window/pause derived from it is still
+    trusted rather than discarded as stale.
+    """
+    profiles = snapshot.get("profiles_doc")
+    if not isinstance(profiles, dict):
+        return False
+    active = profiles.get("active")
+    if not isinstance(active, dict):
+        return False
+    return active.get("basis") == "schedule"
+
+
 def schedules_body(document: Any) -> dict:
     """The validate/PUT body carried over from a full schedules document.
 
@@ -159,6 +194,14 @@ def extract_schedule_state(snapshot: Any) -> ScheduleState:
         return ScheduleState(available=False)
     doc = snapshot.get("schedules_doc")
     if not isinstance(doc, dict):
+        # No schedules document (older firmware, or a temporarily missing/errored
+        # GET /v1/schedules). The document-derived state is unavailable, but a
+        # LIVE schedule_off hold is still authoritative: honour it so the zone
+        # keeps the miner paused and NEVER attempts a prohibited resume while the
+        # firmware is holding it off.
+        if _live_schedule_off(snapshot):
+            return ScheduleState(available=False, schedule_paused=True,
+                                 status="paused")
         return ScheduleState(available=False)
 
     enabled = bool(doc.get("enabled"))
@@ -194,30 +237,41 @@ def extract_schedule_state(snapshot: Any) -> ScheduleState:
             break
 
     # --- schedule_paused: live holds win, then the document's effective action.
-    curtail = snapshot.get("curtail") if isinstance(
-        snapshot.get("curtail"), dict) else {}
-    curtail_schedule_off = (
-        curtail.get("source") == "schedule" and curtail.get("level") == "off"
-    )
-    latch_schedule_off = _latch_reason_is(snapshot.get("latch_doc"), "schedule_off")
+    live_schedule_off = _live_schedule_off(snapshot)
     unsynced = _clock_unsynced(clock_state)
+    # When the firmware reports it is NOT actively evaluating the schedule, its
+    # ``effective_action``/``power_window_w`` are stale leftover state. Do not
+    # synthesize a pause or a window from them unless a live schedule basis
+    # still stands (the active profile reports a ``schedule`` basis). A live
+    # curtail/latch schedule_off hold and the unsynced hold_paused fallback are
+    # genuine conditions and are NOT gated by this.
+    not_evaluating = status.get("evaluating") is False
+    basis_is_schedule = _profiles_basis_is_schedule(snapshot)
+    trust_effective = not (not_evaluating and not basis_is_schedule)
     idle_pause_active = (
-        enabled and not suppressed_by and effective_action_kind == "idle_pause"
+        trust_effective and enabled and not suppressed_by
+        and effective_action_kind == "idle_pause"
     )
     hold_paused_active = enabled and not suppressed_by and (
-        effective_action_kind == "hold_paused"
+        (trust_effective and effective_action_kind == "hold_paused")
         or (unsynced and fallback == "hold_paused")
     )
     schedule_paused = bool(
-        curtail_schedule_off
-        or latch_schedule_off
+        live_schedule_off
         or idle_pause_active
         or hold_paused_active
     )
 
-    # --- power_window_w: an active, schedule-enforced watt ceiling.
+    # --- power_window_w: an active, schedule-enforced watt ceiling. Suppress a
+    # stale window: when the firmware is skipping the active window
+    # (``skip_until_unix`` set) or is not evaluating, the active window has been
+    # cleared back to saved settings, so do not claim a ``power_window`` unless
+    # the active profile basis confirms a schedule still stands.
+    skipped = skip_until_unix is not None
+    window_trustworthy = basis_is_schedule or not (skipped or not_evaluating)
     power_window_w = None
-    if enabled and not suppressed_by and not schedule_paused:
+    if (enabled and not suppressed_by and not schedule_paused
+            and window_trustworthy):
         window = _num(status.get("power_window_w"))
         if window is not None and window > 0:
             power_window_w = window
